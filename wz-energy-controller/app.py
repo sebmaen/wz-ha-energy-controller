@@ -23,8 +23,8 @@ def load_options():
         "control_interval_seconds": max(10, min(3600, int(options.get("control_interval_seconds", 30)))),
         "tibber_power_entity": options.get("tibber_power_entity", "sensor.tibber_pulse_bergstr_5c_leistung"),
         "tibber_export_entity": options.get("tibber_export_entity", "sensor.tibber_pulse_bergstr_5c_einspeiseleistung"),
-        "homeassistant_url": ("http://192.168.68.92:8123" if any(marker in options.get("homeassistant_url", "") for marker in ("homeassistant:8123", "172.30.32.1")) else options.get("homeassistant_url", "http://192.168.68.92:8123").rstrip("/")),
-        "homeassistant_token": options.get("homeassistant_token", ""),
+        "homeassistant_url": ("http://192.168.68.92:8123" if any(marker in options.get("homeassistant_url", "") for marker in ("homeassistant:8123", "172.30.32.1")) else str(options.get("homeassistant_url", "http://192.168.68.92:8123")).strip().rstrip("/")),
+        "homeassistant_token": str(options.get("homeassistant_token", "")).strip(),
     }
 
 
@@ -41,6 +41,7 @@ def ha_get(path):
         "http://homeassistant:8123/api",
     ]
     last_error = None
+    last_errors = []
     for base_url in dict.fromkeys(base_urls):
         request = urllib.request.Request(
             base_url + path,
@@ -51,9 +52,10 @@ def ha_get(path):
                 return json.loads(response.read().decode("utf-8"))
         except Exception as error:
             last_error = error
+            last_errors.append(base_url + " -> " + str(error))
             continue
     if last_error:
-        CONTROL_STATE["warnings"] = ["Home Assistant API request failed: " + str(last_error)]
+        CONTROL_STATE["warnings"] = ["API routes failed: " + "; ".join(str(error) for error in last_errors)]
         return None
 
 
