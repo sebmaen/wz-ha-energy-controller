@@ -23,55 +23,34 @@ def load_options():
         "control_interval_seconds": max(10, min(3600, int(options.get("control_interval_seconds", 30)))),
         "tibber_power_entity": options.get("tibber_power_entity", "sensor.tibber_pulse_bergstr_5c_leistung"),
         "tibber_export_entity": options.get("tibber_export_entity", "sensor.tibber_pulse_bergstr_5c_einspeiseleistung"),
-        "homeassistant_url": str(options.get("homeassistant_url", "http://172.30.32.1:8123")).strip().rstrip("/"),
-        "homeassistant_token": str(options.get("homeassistant_token", "")).strip(),
     }
 
 
 def ha_get(path):
-    options = load_options()
-    token = options["homeassistant_token"] or SUPERVISOR_TOKEN
-    if not token:
-        CONTROL_STATE["warnings"] = ["Home Assistant token is missing"]
+    if not SUPERVISOR_TOKEN:
+        CONTROL_STATE["warnings"] = ["SUPERVISOR_TOKEN is missing"]
         return None
-    base_urls = [
-        options["homeassistant_url"] + "/api",
-        "http://172.30.32.1:8123/api",
-        "http://192.168.68.92:8123/api",
-        HA_API,
-        "http://homeassistant:8123/api",
-    ]
-    last_error = None
-    last_errors = []
-    for base_url in dict.fromkeys(base_urls):
-        request = urllib.request.Request(
-            base_url + path,
-            headers={"Authorization": "Bearer " + token},
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=5) as response:
-                return json.loads(response.read().decode("utf-8"))
-        except Exception as error:
-            last_error = error
-            last_errors.append(base_url + " -> " + str(error))
-            continue
-    if last_error:
-        CONTROL_STATE["warnings"] = ["API routes failed: " + "; ".join(str(error) for error in last_errors)]
+    request = urllib.request.Request(
+        HA_API + path,
+        headers={"Authorization": "Bearer " + SUPERVISOR_TOKEN},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except Exception as error:
+        CONTROL_STATE["warnings"] = ["Home Assistant API request failed: " + str(error)]
         return None
 
 
 def ha_post(path, payload):
-    options = load_options()
-    token = options["homeassistant_token"] or SUPERVISOR_TOKEN
-    if not token:
+    if not SUPERVISOR_TOKEN:
         return False
-    base_url = options["homeassistant_url"] + "/api"
     body = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
-        base_url + path,
+        HA_API + path,
         data=body,
         headers={
-            "Authorization": "Bearer " + token,
+            "Authorization": "Bearer " + SUPERVISOR_TOKEN,
             "Content-Type": "application/json",
         },
         method="POST",
@@ -232,7 +211,7 @@ def dashboard_status():
     counts = {name: len(items) for name, items in devices.items()}
     options = load_options()
     return {
-        "connected": bool(SUPERVISOR_TOKEN or options["homeassistant_token"]),
+        "connected": SUPERVISOR_TOKEN != "",
         "control_enabled": options["enable_control"],
         "minimum_battery_level": load_options()["minimum_battery_level"],
         "maximum_charge_level": load_options()["maximum_charge_level"],
