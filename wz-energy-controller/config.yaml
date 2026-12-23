@@ -1,0 +1,35 @@
+name: "WZ Energy Controller"
+description: "Dashboard and control logic for Tibber, EcoFlow, and Akkudoktor EOS"
+version: "0.1.0"
+slug: "wz_energy_controller"
+url: "https://github.com/sebmaen/wz-ha-energy-controller"
+arch:
+  - amd64
+  - aarch64
+  - armhf
+  - armv7
+startup: application
+boot: auto
+init: false
+ingress: true
+ingress_port: 8099
+panel_icon: mdi:battery-sync
+panel_title: "Energy Controller"
+homeassistant_api: true
+audio: false
+map:
+  - addon_config:rw
+options:
+  enable_control: false
+  minimum_battery_level: 10
+  maximum_charge_level: 100
+  control_interval_seconds: 30
+  tibber_power_entity: "sensor.tibber_pulse_bergstr_5c_leistung"
+  tibber_export_entity: "sensor.tibber_pulse_bergstr_5c_einspeiseleistung"
+schema:
+  enable_control: bool
+  minimum_battery_level: int(10,100)
+  maximum_charge_level: int(10,100)
+  control_interval_seconds: int(10,3600)
+  tibber_power_entity: str
+  tibber_export_entity: str
