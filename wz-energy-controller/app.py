@@ -137,7 +137,6 @@ def read_battery(states, prefix):
         "soc": soc,
         "ac_in_w": ac_in,
         "ac_out_w": ac_out,
-        "net_w": ac_out - ac_in,  # + supplies the house, - charges from the grid
         "min_entity": min_entity if min_entity in states else None,
         "min_level": num(states, min_entity),
     }
@@ -168,10 +167,11 @@ def build_snapshot(states, options):
     batteries = [read_battery(states, p) for p in discover(states, "ac_out_power")]
     pair_batteries(powerstreams, batteries)
     supply = sum(p["out_w"] or 0.0 for p in powerstreams if p["online"])
-    supply += sum(b["net_w"] for b in batteries if b["online"])
+    # Delta AC output feeds its own separate load; only AC input is drawn from the house circuit.
+    delta_input = sum(b["ac_in_w"] for b in batteries if b["online"])
     return {
         "grid": {"net_w": net, "import_w": imported, "export_w": exported},
-        "house_w": None if net is None else max(0.0, net + supply),
+        "house_w": None if net is None else max(0.0, net + supply - delta_input),
         "powerstreams": powerstreams,
         "batteries": batteries,
     }
@@ -416,16 +416,20 @@ function render(d) {
   slots.forEach((b, i) => {
     if (!b) return;
     const lane = i === 0 ? 224 : 236;
-    const fwd = i === 0 ? 'M90 163 V224 H440' : 'M90 297 V236 H440';
-    const rev = i === 0 ? 'M440 224 H90 V163' : 'M440 236 H90 V297';
-    edges += edge(b.net_w >= 0 ? fwd : rev, b.net_w, COLOR.ac, 200, lane - 6);
+    const toBattery = i === 0 ? 'M440 224 H90 V163' : 'M440 236 H90 V297';
+    edges += edge(toBattery, b.ac_in_w, COLOR.ac, 200, lane - 6);
+    const top = i === 0, loadY = top ? 42 : 418;
+    if (b.online) {
+      edges += edge(top ? 'M90 97 V68' : 'M90 363 V392', b.ac_out_w, COLOR.ac, 122, top ? 86 : 382);
+      nodes += box(90, loadY, 150, 52, b.name + ' load', watts(b.ac_out_w), '');
+    }
     const ac = b.ac_in_w || b.ac_out_w ? 'AC ↓' + Math.round(b.ac_in_w) + ' ↑' + Math.round(b.ac_out_w) + ' W' : (b.online ? 'AC idle' : '');
     nodes += box(90, rowY[i], 150, 66, b.name, b.soc == null ? '–' : Math.round(b.soc) + ' %', ac, {soc: b.soc, min: min, off: !b.online});
   });
 
   const net = d.grid ? d.grid.net_w : null;
   edges += edge(net != null && net < 0 ? 'M600 230 H645' : 'M645 230 H600', net, net != null && net < 0 ? COLOR.export : COLOR.import, 622, 220);
-  nodes += box(520, 230, 160, 100, 'House', watts(d.house_w), '');
+  nodes += box(520, 230, 160, 100, 'House', watts(d.house_w), 'excl. Delta loads');
   nodes += box(710, 230, 120, 60, 'Grid (Tibber)', net == null ? '–' : (net >= 0 ? '↓ ' : '↑ ') + watts(Math.abs(net)), net == null ? '' : (net >= 0 ? 'import' : 'export'));
   document.getElementById('graph').innerHTML = edges + nodes;
 

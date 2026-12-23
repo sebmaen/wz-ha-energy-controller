@@ -23,7 +23,9 @@ Every `control_interval_seconds` the controller reads the Tibber meter and sets 
 
 ### House consumption
 
-`house = grid_net + Powerstream output + (Delta AC out − Delta AC in)`
+The Delta AC output feeds its own separate load (shown as its own node); only the Delta AC input is drawn from the house circuit.
+
+`house = grid_net + Powerstream output − Delta AC in`
 
 ## Development
 
