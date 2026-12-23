@@ -1,6 +1,6 @@
 name: "WZ Energy Controller"
 description: "Dashboard and control logic for Tibber, EcoFlow, and Akkudoktor EOS"
-version: "0.1.8"
+version: "0.1.9"
 slug: "wz_energy_controller"
 url: "https://github.com/sebmaen/wz-ha-energy-controller"
 arch:
@@ -13,6 +13,7 @@ boot: auto
 init: false
 ingress: true
 ingress_port: 8099
+host_network: true
 panel_icon: mdi:battery-sync
 panel_title: "Energy Controller"
 homeassistant_api: true
