@@ -23,16 +23,21 @@ def load_options():
         "control_interval_seconds": max(10, min(3600, int(options.get("control_interval_seconds", 30)))),
         "tibber_power_entity": options.get("tibber_power_entity", "sensor.tibber_pulse_bergstr_5c_leistung"),
         "tibber_export_entity": options.get("tibber_export_entity", "sensor.tibber_pulse_bergstr_5c_einspeiseleistung"),
+        "homeassistant_url": options.get("homeassistant_url", "http://homeassistant:8123").rstrip("/"),
+        "homeassistant_token": options.get("homeassistant_token", ""),
     }
 
 
 def ha_get(path):
-    if not SUPERVISOR_TOKEN:
-        CONTROL_STATE["warnings"] = ["SUPERVISOR_TOKEN is missing"]
+    options = load_options()
+    token = options["homeassistant_token"] or SUPERVISOR_TOKEN
+    if not token:
+        CONTROL_STATE["warnings"] = ["Home Assistant token is missing"]
         return None
+    base_url = options["homeassistant_url"] + "/api" if options["homeassistant_token"] else HA_API
     request = urllib.request.Request(
-        HA_API + path,
-        headers={"Authorization": "Bearer " + SUPERVISOR_TOKEN},
+        base_url + path,
+        headers={"Authorization": "Bearer " + token},
     )
     try:
         with urllib.request.urlopen(request, timeout=5) as response:
@@ -43,14 +48,17 @@ def ha_get(path):
 
 
 def ha_post(path, payload):
-    if not SUPERVISOR_TOKEN:
+    options = load_options()
+    token = options["homeassistant_token"] or SUPERVISOR_TOKEN
+    if not token:
         return False
+    base_url = options["homeassistant_url"] + "/api" if options["homeassistant_token"] else HA_API
     body = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
-        HA_API + path,
+        base_url + path,
         data=body,
         headers={
-            "Authorization": "Bearer " + SUPERVISOR_TOKEN,
+            "Authorization": "Bearer " + token,
             "Content-Type": "application/json",
         },
         method="POST",
@@ -209,9 +217,10 @@ def dashboard_status():
             })
 
     counts = {name: len(items) for name, items in devices.items()}
+    options = load_options()
     return {
-        "connected": SUPERVISOR_TOKEN != "",
-        "control_enabled": load_options().get("enable_control", False),
+        "connected": bool(SUPERVISOR_TOKEN or options["homeassistant_token"]),
+        "control_enabled": options["enable_control"],
         "minimum_battery_level": load_options()["minimum_battery_level"],
         "maximum_charge_level": load_options()["maximum_charge_level"],
         "counts": counts,
