@@ -34,7 +34,7 @@ def ha_get(path):
     if not token:
         CONTROL_STATE["warnings"] = ["Home Assistant token is missing"]
         return None
-    base_url = options["homeassistant_url"] + "/api" if options["homeassistant_token"] else HA_API
+    base_url = HA_API
     request = urllib.request.Request(
         base_url + path,
         headers={"Authorization": "Bearer " + token},
@@ -52,7 +52,7 @@ def ha_post(path, payload):
     token = options["homeassistant_token"] or SUPERVISOR_TOKEN
     if not token:
         return False
-    base_url = options["homeassistant_url"] + "/api" if options["homeassistant_token"] else HA_API
+    base_url = HA_API
     body = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
         base_url + path,
