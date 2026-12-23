@@ -11,6 +11,7 @@ API = "http://supervisor/core/api"
 OPTIONS_PATH = "/data/options.json"
 PORT = 8099
 GAIN = 0.8  # damps oscillation caused by EcoFlow cloud latency
+RESUME_MARGIN = 4  # SOC points above the cutoff before the battery is used again
 MAX_BLOCKED_CYCLES = 3
 
 LOCK = threading.Lock()
@@ -36,6 +37,9 @@ def load_options():
         "control_interval_seconds": clamped(raw, "control_interval_seconds", 15, 10, 300),
         "grid_target_w": clamped(raw, "grid_target_w", 15, 0, 200),
         "deadband_w": clamped(raw, "deadband_w", 15, 5, 100),
+        "priority_powerstream": raw.get("priority_powerstream") or "wohnzimmer_powerstream",
+        "grid_charging_powerstream": raw.get("grid_charging_powerstream") or "powerstream_2",
+        "grid_charging_cutoff_level": clamped(raw, "grid_charging_cutoff_level", 18, 10, 60),
         "tibber_power_entity": raw.get("tibber_power_entity") or "sensor.tibber_pulse_bergstr_5c_leistung",
         "tibber_export_entity": raw.get("tibber_export_entity") or "sensor.tibber_pulse_bergstr_5c_einspeiseleistung",
     }
@@ -114,6 +118,7 @@ def read_powerstream(states, prefix):
         "min_level": num(states, min_entity),
         "battery_id": None,
         "planned_w": None,
+        "battery_locked": False,
     }
 
 
@@ -172,27 +177,40 @@ def build_snapshot(states, options):
     }
 
 
-def plan_targets(units, net_w, options):
-    """Closed loop on the meter: new output = measured output + damped grid error."""
-    current = sum(u["out_w"] or 0.0 for u in units)
-    ceiling = sum(u["max_w"] for u in units)
-    desired = max(0.0, min(ceiling, current + GAIN * (net_w - options["grid_target_w"])))
-    caps = {}
-    for u in units:
-        can_discharge = u["soc"] is None or u["soc"] > options["minimum_battery_level"] + 1
-        caps[u["id"]] = u["max_w"] if can_discharge else min(u["max_w"], u["pv_w"])
-    alloc = {u["id"]: 0.0 for u in units}
-    active = [uid for uid, cap in caps.items() if cap > 0.5]
-    remaining = desired
-    while remaining > 0.5 and active:
-        share = remaining / len(active)
-        for uid in list(active):
-            take = min(share, caps[uid] - alloc[uid])
-            alloc[uid] += take
-            remaining -= take
-            if caps[uid] - alloc[uid] < 0.5:
-                active.remove(uid)
-    return {uid: int(round(value)) for uid, value in alloc.items()}
+def update_locks(state, powerstreams, options):
+    """Keep the grid-charging battery's Powerstream off until it has recovered, to avoid a charge/discharge loop."""
+    target = options["grid_charging_powerstream"]
+    cutoff = options["grid_charging_cutoff_level"]
+    for p in powerstreams:
+        if p["id"] != target or p["soc"] is None:
+            continue
+        if p["soc"] <= cutoff:
+            state["locked"].add(target)
+        elif p["soc"] >= cutoff + RESUME_MARGIN:
+            state["locked"].discard(target)
+    return state["locked"]
+
+
+def battery_locked(unit, options, locked):
+    at_floor = unit["soc"] is not None and unit["soc"] <= options["minimum_battery_level"] + 1
+    return unit["id"] in locked or at_floor
+
+
+def plan_targets(units, net_w, options, locked=()):
+    """Closed loop on the meter, served by the priority Powerstream first; the next one only takes the rest."""
+    ordered = sorted(units, key=lambda u: (u["id"] != options["priority_powerstream"], u["id"]))
+    current = sum(u["out_w"] or 0.0 for u in ordered)
+    ceiling = sum(u["max_w"] for u in ordered)
+    remaining = max(0.0, min(ceiling, current + GAIN * (net_w - options["grid_target_w"])))
+    targets = {}
+    for index, u in enumerate(ordered):
+        cap = min(u["max_w"], u["pv_w"]) if battery_locked(u, options, locked) else u["max_w"]
+        take = min(remaining, cap)
+        if index > 0 and take < options["deadband_w"]:
+            take = 0.0
+        targets[u["id"]] = int(round(take))
+        remaining -= take
+    return targets
 
 
 def apply_targets(snapshot, targets, options):
@@ -250,9 +268,11 @@ def run_cycle(state):
 
     if connected and blocker is None:
         state["blocked"] = 0
-        planned = plan_targets(units, net, options)
+        locked = update_locks(state, snapshot["powerstreams"], options)
+        planned = plan_targets(units, net, options, locked)
         for p in snapshot["powerstreams"]:
             p["planned_w"] = planned.get(p["id"])
+            p["battery_locked"] = p["online"] and battery_locked(p, options, locked)
         if options["enable_control"]:
             actions, errors = apply_targets(snapshot, planned, options)
             warnings += errors
@@ -288,7 +308,7 @@ def run_cycle(state):
 
 
 def control_loop():
-    state = {"blocked": 0}
+    state = {"blocked": 0, "locked": set()}
     while True:
         try:
             interval = run_cycle(state)
@@ -391,7 +411,7 @@ function render(d) {
     }
     nodes += box(300, pvY[i], 150, 52, 'Solar', watts(p.pv_w), '', {off: !p.online});
     nodes += box(300, y, 150, 60, p.name, p.online ? watts(p.out_w) : 'offline',
-      p.online && p.setpoint_w != null ? 'set ' + Math.round(p.setpoint_w) + (p.planned_w != null ? ' → ' + p.planned_w : '') + ' W' : '', {off: !p.online});
+      p.online ? (p.battery_locked ? 'battery locked → ' + (p.planned_w == null ? 0 : p.planned_w) + ' W' : (p.setpoint_w != null ? 'set ' + Math.round(p.setpoint_w) + (p.planned_w != null ? ' → ' + p.planned_w : '') + ' W' : '')) : '', {off: !p.online});
   });
   slots.forEach((b, i) => {
     if (!b) return;

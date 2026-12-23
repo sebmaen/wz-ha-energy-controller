@@ -1,6 +1,6 @@
 name: "WZ Energy Controller"
 description: "Dashboard and control logic for Tibber, EcoFlow, and Akkudoktor EOS"
-version: "0.2.0"
+version: "0.2.1"
 slug: "wz_energy_controller"
 url: "https://github.com/sebmaen/wz-ha-energy-controller"
 arch:
@@ -26,6 +26,9 @@ options:
   control_interval_seconds: 15
   grid_target_w: 15
   deadband_w: 15
+  priority_powerstream: "wohnzimmer_powerstream"
+  grid_charging_powerstream: "powerstream_2"
+  grid_charging_cutoff_level: 18
   tibber_power_entity: "sensor.tibber_pulse_bergstr_5c_leistung"
   tibber_export_entity: "sensor.tibber_pulse_bergstr_5c_einspeiseleistung"
 schema:
@@ -34,5 +37,8 @@ schema:
   control_interval_seconds: int(10,300)
   grid_target_w: int(0,200)
   deadband_w: int(5,100)
+  priority_powerstream: str
+  grid_charging_powerstream: str
+  grid_charging_cutoff_level: int(10,60)
   tibber_power_entity: str
   tibber_export_entity: str
