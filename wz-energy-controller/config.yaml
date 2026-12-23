@@ -1,6 +1,6 @@
 name: "WZ Energy Controller"
 description: "Dashboard and control logic for Tibber, EcoFlow, and Akkudoktor EOS"
-version: "0.1.0"
+version: "0.1.1"
 slug: "wz_energy_controller"
 url: "https://github.com/sebmaen/wz-ha-energy-controller"
 arch:
