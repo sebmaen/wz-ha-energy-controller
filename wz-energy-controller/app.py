@@ -28,6 +28,7 @@ def load_options():
 
 def ha_get(path):
     if not SUPERVISOR_TOKEN:
+        CONTROL_STATE["warnings"] = ["SUPERVISOR_TOKEN is missing"]
         return None
     request = urllib.request.Request(
         HA_API + path,
@@ -36,7 +37,8 @@ def ha_get(path):
     try:
         with urllib.request.urlopen(request, timeout=5) as response:
             return json.loads(response.read().decode("utf-8"))
-    except Exception:
+    except Exception as error:
+        CONTROL_STATE["warnings"] = ["Home Assistant API request failed: " + str(error)]
         return None
 
 
@@ -150,6 +152,7 @@ def control_loop():
 
         CONTROL_STATE.update({
             "last_run": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "api_connected": SUPERVISOR_TOKEN != "",
             "grid_power_w": grid_power,
             "export_power_w": export_power,
             "battery_soc": battery_soc,
@@ -324,6 +327,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    print("SUPERVISOR_TOKEN present:", bool(SUPERVISOR_TOKEN), flush=True)
     controller_thread = threading.Thread(target=control_loop, daemon=True)
     controller_thread.start()
     server = ThreadingHTTPServer(("0.0.0.0", 8099), Handler)
