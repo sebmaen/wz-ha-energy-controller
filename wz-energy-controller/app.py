@@ -23,7 +23,7 @@ def load_options():
         "control_interval_seconds": max(10, min(3600, int(options.get("control_interval_seconds", 30)))),
         "tibber_power_entity": options.get("tibber_power_entity", "sensor.tibber_pulse_bergstr_5c_leistung"),
         "tibber_export_entity": options.get("tibber_export_entity", "sensor.tibber_pulse_bergstr_5c_einspeiseleistung"),
-        "homeassistant_url": ("http://172.30.32.1:8123" if "homeassistant:8123" in options.get("homeassistant_url", "") else options.get("homeassistant_url", "http://172.30.32.1:8123").rstrip("/")),
+        "homeassistant_url": ("http://192.168.68.92:8123" if any(marker in options.get("homeassistant_url", "") for marker in ("homeassistant:8123", "172.30.32.1")) else options.get("homeassistant_url", "http://192.168.68.92:8123").rstrip("/")),
         "homeassistant_token": options.get("homeassistant_token", ""),
     }
 
@@ -36,6 +36,7 @@ def ha_get(path):
         return None
     base_urls = [
         options["homeassistant_url"] + "/api",
+        "http://192.168.68.92:8123/api",
         HA_API,
         "http://homeassistant:8123/api",
     ]
