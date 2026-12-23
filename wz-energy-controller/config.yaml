@@ -1,6 +1,6 @@
 name: "WZ Energy Controller"
 description: "Dashboard and control logic for Tibber, EcoFlow, and Akkudoktor EOS"
-version: "0.1.10"
+version: "0.2.0"
 slug: "wz_energy_controller"
 url: "https://github.com/sebmaen/wz-ha-energy-controller"
 arch:
@@ -23,14 +23,16 @@ map:
 options:
   enable_control: false
   minimum_battery_level: 10
-  maximum_charge_level: 100
-  control_interval_seconds: 30
+  control_interval_seconds: 15
+  grid_target_w: 15
+  deadband_w: 15
   tibber_power_entity: "sensor.tibber_pulse_bergstr_5c_leistung"
   tibber_export_entity: "sensor.tibber_pulse_bergstr_5c_einspeiseleistung"
 schema:
   enable_control: bool
   minimum_battery_level: int(10,100)
-  maximum_charge_level: int(10,100)
-  control_interval_seconds: int(10,3600)
+  control_interval_seconds: int(10,300)
+  grid_target_w: int(0,200)
+  deadband_w: int(5,100)
   tibber_power_entity: str
   tibber_export_entity: str

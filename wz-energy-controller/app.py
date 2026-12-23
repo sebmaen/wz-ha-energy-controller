@@ -1,309 +1,450 @@
 import json
 import os
+import re
 import threading
 import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SUPERVISOR_TOKEN = os.getenv("SUPERVISOR_TOKEN", "")
-HA_API = "http://supervisor/core/api"
+TOKEN = os.getenv("SUPERVISOR_TOKEN", "")
+API = "http://supervisor/core/api"
 OPTIONS_PATH = "/data/options.json"
+PORT = 8099
+GAIN = 0.8  # damps oscillation caused by EcoFlow cloud latency
+MAX_BLOCKED_CYCLES = 3
+
+LOCK = threading.Lock()
+LATEST = {"ready": False}
+
+
+def clamped(raw, key, default, low, high):
+    try:
+        return max(low, min(high, int(raw.get(key, default))))
+    except (TypeError, ValueError):
+        return default
 
 
 def load_options():
     try:
-        with open(OPTIONS_PATH, "r", encoding="utf-8") as file:
-            options = json.load(file)
-    except (FileNotFoundError, json.JSONDecodeError):
-        options = {}
+        with open(OPTIONS_PATH, encoding="utf-8") as file:
+            raw = json.load(file)
+    except (OSError, json.JSONDecodeError):
+        raw = {}
     return {
-        "enable_control": bool(options.get("enable_control", False)),
-        "minimum_battery_level": max(10, min(100, int(options.get("minimum_battery_level", 10)))),
-        "maximum_charge_level": max(10, min(100, int(options.get("maximum_charge_level", 100)))),
-        "control_interval_seconds": max(10, min(3600, int(options.get("control_interval_seconds", 30)))),
-        "tibber_power_entity": options.get("tibber_power_entity", "sensor.tibber_pulse_bergstr_5c_leistung"),
-        "tibber_export_entity": options.get("tibber_export_entity", "sensor.tibber_pulse_bergstr_5c_einspeiseleistung"),
+        "enable_control": bool(raw.get("enable_control", False)),
+        "minimum_battery_level": clamped(raw, "minimum_battery_level", 10, 10, 100),
+        "control_interval_seconds": clamped(raw, "control_interval_seconds", 15, 10, 300),
+        "grid_target_w": clamped(raw, "grid_target_w", 15, 0, 200),
+        "deadband_w": clamped(raw, "deadband_w", 15, 5, 100),
+        "tibber_power_entity": raw.get("tibber_power_entity") or "sensor.tibber_pulse_bergstr_5c_leistung",
+        "tibber_export_entity": raw.get("tibber_export_entity") or "sensor.tibber_pulse_bergstr_5c_einspeiseleistung",
     }
 
 
-def ha_get(path):
-    if not SUPERVISOR_TOKEN:
-        CONTROL_STATE["warnings"] = ["SUPERVISOR_TOKEN is missing"]
-        return None
+def ha_request(path, payload=None):
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
-        HA_API + path,
-        headers={"Authorization": "Bearer " + SUPERVISOR_TOKEN},
+        API + path,
+        data=data,
+        method="GET" if data is None else "POST",
+        headers={"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"},
     )
+    with urllib.request.urlopen(request, timeout=8) as response:
+        body = response.read()
+        return json.loads(body) if body else None
+
+
+def fetch_states():
+    return {item["entity_id"]: item for item in ha_request("/states")}
+
+
+def num(states, entity_id):
     try:
-        with urllib.request.urlopen(request, timeout=5) as response:
-            return json.loads(response.read().decode("utf-8"))
+        return float(states[entity_id]["state"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def text(states, entity_id):
+    return (states.get(entity_id) or {}).get("state")
+
+
+def attr(states, entity_id, key):
+    return ((states.get(entity_id) or {}).get("attributes") or {}).get(key)
+
+
+def discover(states, suffix):
+    pattern = re.compile(r"^sensor\.(.+)_%s$" % suffix)
+    return sorted({m.group(1) for entity_id in states for m in [pattern.match(entity_id)] if m})
+
+
+def device_name(states, prefix):
+    friendly = attr(states, "sensor.%s_status" % prefix, "friendly_name") or ""
+    return re.sub(r"\s+status$", "", friendly, flags=re.I) or prefix.replace("_", " ").title()
+
+
+def read_powerstream(states, prefix):
+    sensor = lambda key: "sensor.%s_%s" % (prefix, key)
+    setpoint = "number.%s_custom_load_power" % prefix
+    mode_entity = "select.%s_power_supply_mode" % prefix
+    min_entity = "number.%s_min_discharge_level" % prefix
+    pv = sum(num(states, sensor(key)) or 0.0 for key in ("solar_1_watts", "solar_2_watts"))
+    out = num(states, sensor("inverter_output_watts"))
+    online = text(states, sensor("status")) == "online"
+    rated = num(states, sensor("rated_power"))
+    max_w = attr(states, setpoint, "max")
+    supply_option = next(
+        (o for o in (attr(states, mode_entity, "options") or []) if "supply" in o.lower()), None
+    )
+    return {
+        "id": prefix,
+        "name": device_name(states, prefix),
+        "online": online,
+        "pv_w": pv,
+        "out_w": out,
+        "soc": num(states, sensor("battery_charge")),
+        "batt_w": (pv - (out or 0.0)) if online else 0.0,  # + charging, - discharging
+        "setpoint_entity": setpoint if setpoint in states else None,
+        "setpoint_w": num(states, setpoint),
+        "max_w": float(max_w if max_w is not None else (rated or 800.0)),
+        "mode_entity": mode_entity if mode_entity in states else None,
+        "mode": text(states, mode_entity),
+        "mode_supply_option": supply_option,
+        "min_entity": min_entity if min_entity in states else None,
+        "min_level": num(states, min_entity),
+        "battery_id": None,
+        "planned_w": None,
+    }
+
+
+def read_battery(states, prefix):
+    sensor = lambda key: "sensor.%s_%s" % (prefix, key)
+    min_entity = "number.%s_min_discharge_level" % prefix
+    ac_in = num(states, sensor("ac_in_power")) or 0.0
+    ac_out = num(states, sensor("ac_out_power")) or 0.0
+    soc = num(states, sensor("battery_level"))
+    if soc is None:
+        soc = num(states, sensor("main_battery_level"))
+    return {
+        "id": prefix,
+        "name": device_name(states, prefix),
+        "online": text(states, sensor("status")) == "online",
+        "soc": soc,
+        "ac_in_w": ac_in,
+        "ac_out_w": ac_out,
+        "net_w": ac_out - ac_in,  # + supplies the house, - charges from the grid
+        "min_entity": min_entity if min_entity in states else None,
+        "min_level": num(states, min_entity),
+    }
+
+
+def pair_batteries(powerstreams, batteries):
+    # A Powerstream reports its attached battery's SOC, so equal SOC identifies the pair.
+    pairs = sorted(
+        (abs(p["soc"] - b["soc"]), p["id"], b["id"])
+        for p in powerstreams
+        for b in batteries
+        if p["online"] and b["online"] and p["soc"] is not None and b["soc"] is not None
+    )
+    used_ps, used_battery = set(), set()
+    for diff, ps_id, battery_id in pairs:
+        if diff > 2 or ps_id in used_ps or battery_id in used_battery:
+            continue
+        next(p for p in powerstreams if p["id"] == ps_id)["battery_id"] = battery_id
+        used_ps.add(ps_id)
+        used_battery.add(battery_id)
+
+
+def build_snapshot(states, options):
+    imported = num(states, options["tibber_power_entity"])
+    exported = num(states, options["tibber_export_entity"]) or 0.0
+    net = None if imported is None else imported - exported
+    powerstreams = [read_powerstream(states, p) for p in discover(states, "inverter_output_watts")]
+    batteries = [read_battery(states, p) for p in discover(states, "ac_out_power")]
+    pair_batteries(powerstreams, batteries)
+    supply = sum(p["out_w"] or 0.0 for p in powerstreams if p["online"])
+    supply += sum(b["net_w"] for b in batteries if b["online"])
+    return {
+        "grid": {"net_w": net, "import_w": imported, "export_w": exported},
+        "house_w": None if net is None else max(0.0, net + supply),
+        "powerstreams": powerstreams,
+        "batteries": batteries,
+    }
+
+
+def plan_targets(units, net_w, options):
+    """Closed loop on the meter: new output = measured output + damped grid error."""
+    current = sum(u["out_w"] or 0.0 for u in units)
+    ceiling = sum(u["max_w"] for u in units)
+    desired = max(0.0, min(ceiling, current + GAIN * (net_w - options["grid_target_w"])))
+    caps = {}
+    for u in units:
+        can_discharge = u["soc"] is None or u["soc"] > options["minimum_battery_level"] + 1
+        caps[u["id"]] = u["max_w"] if can_discharge else min(u["max_w"], u["pv_w"])
+    alloc = {u["id"]: 0.0 for u in units}
+    active = [uid for uid, cap in caps.items() if cap > 0.5]
+    remaining = desired
+    while remaining > 0.5 and active:
+        share = remaining / len(active)
+        for uid in list(active):
+            take = min(share, caps[uid] - alloc[uid])
+            alloc[uid] += take
+            remaining -= take
+            if caps[uid] - alloc[uid] < 0.5:
+                active.remove(uid)
+    return {uid: int(round(value)) for uid, value in alloc.items()}
+
+
+def apply_targets(snapshot, targets, options):
+    actions, warnings = [], []
+
+    def call(domain, service, payload, label):
+        try:
+            ha_request("/services/%s/%s" % (domain, service), payload)
+            actions.append(label)
+        except Exception as error:
+            warnings.append("%s failed: %s" % (label, error))
+
+    for p in snapshot["powerstreams"]:
+        if not p["online"]:
+            continue
+        if p["mode_entity"] and p["mode_supply_option"] and p["mode"] != p["mode_supply_option"]:
+            call("select", "select_option",
+                 {"entity_id": p["mode_entity"], "option": p["mode_supply_option"]},
+                 "%s mode" % p["name"])
+        if p["id"] in targets and p["setpoint_entity"]:
+            target = targets[p["id"]]
+            if p["setpoint_w"] is None or abs(target - p["setpoint_w"]) >= options["deadband_w"]:
+                call("number", "set_value",
+                     {"entity_id": p["setpoint_entity"], "value": target},
+                     "%s -> %d W" % (p["name"], target))
+    # Reserve limits are only ever raised to the configured minimum, never lowered.
+    for device in snapshot["powerstreams"] + snapshot["batteries"]:
+        if device["online"] and device["min_entity"] and device["min_level"] is not None \
+                and device["min_level"] < options["minimum_battery_level"]:
+            call("number", "set_value",
+                 {"entity_id": device["min_entity"], "value": options["minimum_battery_level"]},
+                 "%s reserve" % device["name"])
+    return actions, warnings
+
+
+def run_cycle(state):
+    options = load_options()
+    snapshot = {"grid": {"net_w": None, "import_w": None, "export_w": None}, "house_w": None,
+                "powerstreams": [], "batteries": []}
+    warnings, actions, planned, status = [], [], {}, "waiting"
+    connected = True
+    try:
+        snapshot = build_snapshot(fetch_states(), options)
     except Exception as error:
-        CONTROL_STATE["warnings"] = ["Home Assistant API request failed: " + str(error)]
-        return None
+        connected = False
+        warnings.append("Home Assistant API: %s" % error)
 
+    units = [p for p in snapshot["powerstreams"] if p["online"] and p["setpoint_entity"]]
+    net = snapshot["grid"]["net_w"]
+    blocker = None
+    if connected and net is None:
+        blocker = "Tibber power unavailable"
+    elif connected and not units:
+        blocker = "No online Powerstream"
 
-def ha_post(path, payload):
-    if not SUPERVISOR_TOKEN:
-        return False
-    body = json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(
-        HA_API + path,
-        data=body,
-        headers={
-            "Authorization": "Bearer " + SUPERVISOR_TOKEN,
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=5) as response:
-            return 200 <= response.status < 300
-    except Exception:
-        return False
+    if connected and blocker is None:
+        state["blocked"] = 0
+        planned = plan_targets(units, net, options)
+        for p in snapshot["powerstreams"]:
+            p["planned_w"] = planned.get(p["id"])
+        if options["enable_control"]:
+            actions, errors = apply_targets(snapshot, planned, options)
+            warnings += errors
+            status = "active"
+        else:
+            status = "dry-run"
+    elif connected:
+        warnings.append(blocker)
+        status = "blocked"
+        state["blocked"] += 1
+        if options["enable_control"] and state["blocked"] == MAX_BLOCKED_CYCLES:
+            # Without a meter reading the last setpoint could export, so fall back to 0.
+            actions, errors = apply_targets(snapshot, {p["id"]: 0 for p in units}, options)
+            warnings += errors
 
-
-def classify(entity_id, friendly_name):
-    text = (entity_id + " " + friendly_name).lower()
-    if "tibber" in text or "pulse" in text:
-        return "Tibber"
-    if "ecoflow" in text or "powerstream" in text or "delta" in text:
-        return "EcoFlow"
-    if "eos" in text or "akkudoktor" in text:
-        return "EOS"
-    return None
-
-
-def parse_number(value):
-    try:
-        return float(str(value).replace(",", "."))
-    except (TypeError, ValueError):
-        return None
-
-
-CONTROL_STATE = {
-    "mode": "waiting",
-    "last_run": None,
-    "grid_power_w": None,
-    "export_power_w": None,
-    "battery_soc": None,
-    "actions": [],
-    "warnings": [],
-}
-
-
-def find_state(states, entity_id):
-    return next((state for state in states if state.get("entity_id") == entity_id), None)
-
-
-def find_entities(states, terms, domains=None):
-    matches = []
-    for state in states:
-        entity_id = state.get("entity_id", "")
-        if domains and not any(entity_id.startswith(domain + ".") for domain in domains):
-            continue
-        text = (entity_id + " " + state.get("attributes", {}).get("friendly_name", "")).lower()
-        if all(term in text for term in terms):
-            matches.append(state)
-    return matches
-
-
-def set_ecoflow_limits(states, options, battery_soc=None, export_power=None):
-    actions = []
-    minimum = max(10, int(options["minimum_battery_level"]))
-    maximum = max(minimum, int(options["maximum_charge_level"]))
-
-    for state in states:
-        entity_id = state.get("entity_id", "")
-        text = (entity_id + " " + state.get("attributes", {}).get("friendly_name", "")).lower()
-        if not entity_id.startswith("number."):
-            continue
-        if "ecoflow" not in text and not any(marker in text for marker in ("delta", "powerstream", "pro", "max")):
-            continue
-
-        if "min" in text and "discharge" in text:
-            actions.append((entity_id, "number/set_value", {"entity_id": entity_id, "value": minimum}))
-        elif "backup reserve" in text:
-            actions.append((entity_id, "number/set_value", {"entity_id": entity_id, "value": minimum}))
-        elif "max" in text and "charge" in text:
-            actions.append((entity_id, "number/set_value", {"entity_id": entity_id, "value": maximum}))
-        elif "ac" in text and "charging" in text and "power" in text:
-            if battery_soc is not None and battery_soc < 100 and export_power is not None:
-                charging_power = max(0, min(4000, int(export_power)))
-            else:
-                charging_power = 0
-            actions.append((entity_id, "number/set_value", {"entity_id": entity_id, "value": charging_power}))
-    return actions
+    with LOCK:
+        LATEST.clear()
+        LATEST.update(snapshot)
+        LATEST.update({
+            "ready": True,
+            "connected": connected,
+            "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "control": {
+                "enabled": options["enable_control"],
+                "status": status,
+                "target_grid_w": options["grid_target_w"],
+                "minimum_battery_level": options["minimum_battery_level"],
+                "actions": actions,
+                "warnings": warnings,
+            },
+        })
+    return options["control_interval_seconds"]
 
 
 def control_loop():
+    state = {"blocked": 0}
     while True:
-        options = load_options()
-        states = ha_get("/states") or []
-        tibber_power = find_state(states, options["tibber_power_entity"])
-        tibber_export = find_state(states, options["tibber_export_entity"])
-        grid_power = parse_number(tibber_power.get("state")) if tibber_power else None
-        export_power = parse_number(tibber_export.get("state")) if tibber_export else None
-
-        soc_states = find_entities(states, ("battery",), ("sensor",))
-        soc_candidates = [state for state in soc_states if any(term in state.get("entity_id", "").lower() for term in ("level", "soc"))]
-        soc_values = [parse_number(state.get("state")) for state in soc_candidates]
-        soc_values = [value for value in soc_values if value is not None]
-        battery_soc = min(soc_values) if soc_values else None
-
-        CONTROL_STATE.update({
-            "last_run": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "api_connected": SUPERVISOR_TOKEN != "",
-            "grid_power_w": grid_power,
-            "export_power_w": export_power,
-            "battery_soc": battery_soc,
-            "actions": [],
-            "warnings": [],
-        })
-
-        if not options["enable_control"]:
-            CONTROL_STATE["mode"] = "waiting"
-            time.sleep(options["control_interval_seconds"])
-            continue
-
-        if battery_soc is None:
-            CONTROL_STATE["mode"] = "blocked"
-            CONTROL_STATE["warnings"].append("No enabled EcoFlow battery SOC entity found")
-            time.sleep(options["control_interval_seconds"])
-            continue
-
-        if grid_power is None:
-            CONTROL_STATE["mode"] = "blocked"
-            CONTROL_STATE["warnings"].append("Tibber live power entity unavailable")
-            time.sleep(options["control_interval_seconds"])
-            continue
-
-        if battery_soc < 10:
-            CONTROL_STATE["mode"] = "reserve"
-        elif export_power is not None and export_power > 100:
-            CONTROL_STATE["mode"] = "use_surplus"
-        else:
-            CONTROL_STATE["mode"] = "balance"
-
-        for entity_id, path, payload in set_ecoflow_limits(states, options, battery_soc, export_power):
-            if ha_post("/services/" + path, payload):
-                CONTROL_STATE["actions"].append(entity_id)
-            else:
-                CONTROL_STATE["warnings"].append("Failed to update " + entity_id)
-
-        time.sleep(options["control_interval_seconds"])
-
-
-def dashboard_status():
-    states = ha_get("/states") or []
-    devices = {"Tibber": [], "EcoFlow": [], "EOS": []}
-    for state in states:
-        attributes = state.get("attributes", {})
-        friendly_name = attributes.get("friendly_name", state["entity_id"])
-        category = classify(state["entity_id"], friendly_name)
-        if category:
-            devices[category].append({
-                "entity_id": state["entity_id"],
-                "name": friendly_name,
-                "state": state.get("state", "unknown"),
-                "unit": attributes.get("unit_of_measurement", ""),
-            })
-
-    counts = {name: len(items) for name, items in devices.items()}
-    options = load_options()
-    return {
-        "connected": SUPERVISOR_TOKEN != "",
-        "control_enabled": options["enable_control"],
-        "minimum_battery_level": load_options()["minimum_battery_level"],
-        "maximum_charge_level": load_options()["maximum_charge_level"],
-        "counts": counts,
-        "devices": devices,
-        "control": CONTROL_STATE,
-    }
+        try:
+            interval = run_cycle(state)
+        except Exception as error:
+            print("cycle failed:", error, flush=True)
+            interval = 15
+        time.sleep(interval)
 
 
 PAGE = """<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>WZ Energy Controller</title>
-  <style>
-    :root { --ink:#17211a; --paper:#eef3ec; --panel:#fff; --green:#247a4a; --amber:#bd7a16; --line:#d8e0d4; }
-    * { box-sizing:border-box; }
-    body { margin:0; background:var(--paper); color:var(--ink); font-family:"IBM Plex Sans", "Segoe UI", sans-serif; }
-    header { padding:20px 24px; border-bottom:1px solid var(--line); background:#f8faf7; }
-    h1 { margin:0; font-size:20px; }
-    main { max-width:1100px; margin:auto; padding:24px; }
-    .summary { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; }
-    .card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:16px; }
-    .card h2 { margin:0 0 8px; font-size:14px; text-transform:uppercase; }
-    .count { font-size:34px; font-weight:700; }
-    .status { margin:20px 0 12px; display:flex; gap:8px; flex-wrap:wrap; }
-    .badge { border-radius:999px; padding:6px 10px; font-size:13px; background:#e3ebe0; }
-    .badge.warning { background:#f7e7c8; color:#704a10; }
-    table { width:100%; border-collapse:collapse; background:var(--panel); }
-    th,td { text-align:left; border-bottom:1px solid var(--line); padding:10px 12px; }
-    th { font-size:12px; text-transform:uppercase; }
-    td:last-child { text-align:right; }
-    .section { margin-top:18px; }
-    @media (max-width:700px) { .summary { grid-template-columns:1fr; } main { padding:16px; } th:nth-child(1),td:nth-child(1) { display:none; } }
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WZ Energy Controller</title>
+<style>
+  :root { --ink:#17211a; --muted:#66756b; --paper:#eef3ec; --panel:#fff; --line:#d8e0d4; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--paper); color:var(--ink); font-family:"IBM Plex Sans","Segoe UI",sans-serif; }
+  header { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; padding:16px 24px; border-bottom:1px solid var(--line); background:#f8faf7; }
+  h1 { margin:0; font-size:19px; }
+  main { max-width:960px; margin:auto; padding:20px; }
+  .badge { border-radius:999px; padding:5px 12px; font-size:13px; background:#e3ebe0; }
+  .badge.live { background:#cfeedd; color:#17582f; }
+  .badge.dry { background:#f7e7c8; color:#704a10; }
+  .badge.bad { background:#f6d4d2; color:#8a2420; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:12px; margin-bottom:14px; }
+  svg { width:100%; height:auto; display:block; }
+  .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; }
+  .kpi span { display:block; font-size:12px; color:var(--muted); text-transform:uppercase; }
+  .kpi b { font-size:20px; }
+  .warn { color:#8a2420; font-size:14px; margin:4px 0 0; }
+  .node .box { fill:#fff; stroke:#b9c6bd; stroke-width:1.5; }
+  .node .t { font-size:11px; fill:var(--muted); text-anchor:middle; }
+  .node .v { font-size:17px; font-weight:700; fill:var(--ink); text-anchor:middle; }
+  .node .s { font-size:11px; fill:var(--muted); text-anchor:middle; }
+  .node.off { opacity:.45; }
+  .lbl { font-size:12px; font-weight:600; text-anchor:middle; fill:#33433a; paint-order:stroke; stroke:#fff; stroke-width:4px; }
+  .flow { stroke-dasharray:7 6; animation:dash .8s linear infinite; }
+  @keyframes dash { to { stroke-dashoffset:-13; } }
+</style>
 </head>
 <body>
-  <header><h1>WZ Energy Controller</h1></header>
-  <main>
-    <div class="status">
-      <span class="badge" id="connection">Connecting</span>
-      <span class="badge warning" id="control">Control disabled</span>
-    </div>
-    <div class="summary" id="summary"></div>
-    <section class="section">
-      <h2>Control status</h2>
-      <table><tbody>
-        <tr><td>Mode</td><td id="mode">waiting</td></tr>
-        <tr><td>Battery SOC</td><td id="soc">unknown</td></tr>
-        <tr><td>Tibber grid power</td><td id="grid">unknown</td></tr>
-        <tr><td>Tibber export</td><td id="export">unknown</td></tr>
-        <tr><td>Last run</td><td id="last-run">never</td></tr>
-        <tr><td>Warnings</td><td id="warnings">none</td></tr>
-      </tbody></table>
-    </section>
-    <div id="entities"></div>
-  </main>
-  <script>
-    async function refresh() {
-      const response = await fetch('api/status', {cache:'no-store'});
-      const data = await response.json();
-      document.querySelector('#connection').textContent = data.connected ? 'Home Assistant connected' : 'API unavailable';
-      document.querySelector('#control').textContent = data.control_enabled ? 'Control enabled' : 'Control disabled';
-      document.querySelector('#mode').textContent = data.control.mode;
-      document.querySelector('#soc').textContent = data.control.battery_soc === null ? 'unknown' : data.control.battery_soc + ' %';
-      document.querySelector('#grid').textContent = data.control.grid_power_w === null ? 'unknown' : data.control.grid_power_w + ' W';
-      document.querySelector('#export').textContent = data.control.export_power_w === null ? 'unknown' : data.control.export_power_w + ' W';
-      document.querySelector('#last-run').textContent = data.control.last_run || 'never';
-      document.querySelector('#warnings').textContent = data.control.warnings.length ? data.control.warnings.join('; ') : 'none';
-      document.querySelector('#summary').innerHTML = Object.entries(data.counts).map(([name,count]) =>
-        `<article class="card"><h2>${name}</h2><div class="count">${count}</div></article>`
-      ).join('');
-      document.querySelector('#entities').innerHTML = Object.entries(data.devices).map(([name,items]) =>
-        items.length ? `<section class="section"><h2>${name}</h2><table><thead><tr><th>Entity</th><th>Name</th><th>State</th></tr></thead><tbody>` +
-        items.slice(0,30).map(item => `<tr><td>${item.entity_id}</td><td>${item.name}</td><td>${item.state} ${item.unit}</td></tr>`).join('') +
-        `</tbody></table></section>` : ''
-      ).join('');
+<header>
+  <h1>WZ Energy Controller</h1>
+  <span class="badge" id="mode">Starting</span>
+</header>
+<main>
+  <div class="card"><svg id="graph" viewBox="0 0 800 460" role="img" aria-label="Energy flow"></svg></div>
+  <div class="card">
+    <div class="kpis" id="kpis"></div>
+    <div id="warnings"></div>
+  </div>
+</main>
+<script>
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const watts = v => v == null ? '–' : Math.round(v) + ' W';
+const COLOR = {solar:'#d99a00', battery:'#2f6fdb', import:'#c0504d', export:'#2e9b5f', ac:'#7a4fc4'};
+
+function box(cx, cy, w, h, title, main, sub, o) {
+  o = o || {};
+  const x = cx - w / 2, y = cy - h / 2, hasBar = o.soc != null;
+  const pct = hasBar ? Math.max(0, Math.min(100, o.soc)) : 0;
+  const bar = hasBar
+    ? '<rect x="' + (x + 10) + '" y="' + (y + h - 12) + '" width="' + (w - 20) + '" height="5" rx="2.5" fill="#e3e9e2"/>' +
+      '<rect x="' + (x + 10) + '" y="' + (y + h - 12) + '" width="' + (pct / 100 * (w - 20)) + '" height="5" rx="2.5" fill="' + (pct <= o.min ? '#c0504d' : '#2e9b5f') + '"/>'
+    : '';
+  return '<g class="node' + (o.off ? ' off' : '') + '"><rect class="box" x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" rx="10"/>' +
+    '<text class="t" x="' + cx + '" y="' + (y + 16) + '">' + esc(title) + '</text>' +
+    '<text class="v" x="' + cx + '" y="' + (y + h / 2 + (hasBar ? 3 : 7)) + '">' + esc(main) + '</text>' +
+    (sub ? '<text class="s" x="' + cx + '" y="' + (y + h - (hasBar ? 17 : 8)) + '">' + esc(sub) + '</text>' : '') + bar + '</g>';
+}
+
+function edge(d, w, color, lx, ly) {
+  const a = Math.abs(w || 0), on = a >= 3;
+  return '<path d="' + d + '" class="' + (on ? 'flow' : '') + '" fill="none" stroke="' + (on ? color : '#cfd8d2') + '" stroke-width="' + (on ? 2 + Math.min(5, a / 250) : 1.5) + '"/>' +
+    (on ? '<text class="lbl" x="' + lx + '" y="' + ly + '">' + Math.round(a) + ' W</text>' : '');
+}
+
+function render(d) {
+  const ctl = d.control || {};
+  const min = ctl.minimum_battery_level || 10;
+  const rowY = [130, 330], pvY = [42, 418];
+  const ps = (d.powerstreams || []).slice(0, 2);
+  const slots = [null, null];
+  ps.forEach((p, i) => { slots[i] = (d.batteries || []).find(b => b.id === p.battery_id) || null; });
+  const spare = (d.batteries || []).filter(b => slots.indexOf(b) < 0);
+  for (let i = 0; i < 2; i++) if (!slots[i] && spare.length) slots[i] = spare.shift();
+
+  let edges = '', nodes = '';
+  ps.forEach((p, i) => {
+    const y = rowY[i];
+    edges += i === 0 ? edge('M300 68 V100', p.pv_w, COLOR.solar, 330, 90) : edge('M300 392 V360', p.pv_w, COLOR.solar, 330, 382);
+    edges += i === 0 ? edge('M375 130 C420 130 400 205 440 205', p.out_w, COLOR.battery, 412, 158)
+                     : edge('M375 330 C420 330 400 255 440 255', p.out_w, COLOR.battery, 412, 316);
+    const b = slots[i];
+    if (b && p.battery_id === b.id) {
+      const w = p.batt_w || 0;
+      edges += edge(w >= 0 ? 'M225 ' + y + ' H165' : 'M165 ' + y + ' H225', w, COLOR.battery, 195, y - 8);
     }
-    refresh();
-    setInterval(refresh, 15000);
-  </script>
+    nodes += box(300, pvY[i], 150, 52, 'Solar', watts(p.pv_w), '', {off: !p.online});
+    nodes += box(300, y, 150, 60, p.name, p.online ? watts(p.out_w) : 'offline',
+      p.online && p.setpoint_w != null ? 'set ' + Math.round(p.setpoint_w) + (p.planned_w != null ? ' → ' + p.planned_w : '') + ' W' : '', {off: !p.online});
+  });
+  slots.forEach((b, i) => {
+    if (!b) return;
+    const lane = i === 0 ? 224 : 236;
+    const fwd = i === 0 ? 'M90 163 V224 H440' : 'M90 297 V236 H440';
+    const rev = i === 0 ? 'M440 224 H90 V163' : 'M440 236 H90 V297';
+    edges += edge(b.net_w >= 0 ? fwd : rev, b.net_w, COLOR.ac, 200, lane - 6);
+    const ac = b.ac_in_w || b.ac_out_w ? 'AC ↓' + Math.round(b.ac_in_w) + ' ↑' + Math.round(b.ac_out_w) + ' W' : (b.online ? 'AC idle' : '');
+    nodes += box(90, rowY[i], 150, 66, b.name, b.soc == null ? '–' : Math.round(b.soc) + ' %', ac, {soc: b.soc, min: min, off: !b.online});
+  });
+
+  const net = d.grid ? d.grid.net_w : null;
+  edges += edge(net != null && net < 0 ? 'M600 230 H645' : 'M645 230 H600', net, net != null && net < 0 ? COLOR.export : COLOR.import, 622, 220);
+  nodes += box(520, 230, 160, 100, 'House', watts(d.house_w), '');
+  nodes += box(710, 230, 120, 60, 'Grid (Tibber)', net == null ? '–' : (net >= 0 ? '↓ ' : '↑ ') + watts(Math.abs(net)), net == null ? '' : (net >= 0 ? 'import' : 'export'));
+  document.getElementById('graph').innerHTML = edges + nodes;
+
+  const badge = document.getElementById('mode');
+  const label = {active:'Live control', 'dry-run':'Dry-run', blocked:'Blocked', waiting:'Waiting'}[ctl.status] || 'Starting';
+  badge.textContent = label;
+  badge.className = 'badge ' + (ctl.status === 'active' ? 'live' : ctl.status === 'dry-run' ? 'dry' : ctl.status === 'blocked' ? 'bad' : '');
+
+  const out = ps.filter(p => p.online).reduce((s, p) => s + (p.out_w || 0), 0);
+  const plan = ps.filter(p => p.online && p.planned_w != null).reduce((s, p) => s + p.planned_w, 0);
+  const kpi = (k, v) => '<div class="kpi"><span>' + k + '</span><b>' + v + '</b></div>';
+  document.getElementById('kpis').innerHTML =
+    kpi('Grid now', net == null ? '–' : (net >= 0 ? '+' : '') + Math.round(net) + ' W') +
+    kpi('Grid target', '+' + (ctl.target_grid_w || 0) + ' W') +
+    kpi('Powerstream out', Math.round(out) + (ctl.status === 'dry-run' || ctl.status === 'active' ? ' → ' + plan : '') + ' W') +
+    kpi('Min. battery', min + ' %');
+  const warnings = ctl.warnings || [];
+  document.getElementById('warnings').innerHTML = warnings.map(w => '<p class="warn">' + esc(w) + '</p>').join('') +
+    (ctl.status === 'dry-run' ? '<p class="warn" style="color:#704a10">Dry-run: enable_control is off, nothing is sent to the Powerstreams.</p>' : '');
+}
+
+async function refresh() {
+  try {
+    const d = await (await fetch('api/status', {cache: 'no-store'})).json();
+    if (d.ready) render(d);
+  } catch (e) { document.getElementById('mode').textContent = 'Offline'; }
+}
+refresh();
+setInterval(refresh, 5000);
+</script>
 </body>
 </html>
 """
 
 
 class Handler(BaseHTTPRequestHandler):
-    def send_json(self, payload, status=200):
-        body = json.dumps(payload).encode("utf-8")
+    def respond(self, body, content_type, status=200):
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -311,26 +452,20 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?", 1)[0].rstrip("/")
         if path in ("", "/"):
-            body = PAGE.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
-        if path == "/api/status":
-            self.send_json(dashboard_status())
-            return
-        self.send_json({"error": "not found"}, 404)
+            self.respond(PAGE.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/api/status":
+            with LOCK:
+                body = json.dumps(LATEST).encode("utf-8")
+            self.respond(body, "application/json")
+        else:
+            self.respond(b'{"error": "not found"}', "application/json", 404)
 
     def log_message(self, format, *args):
-        print(format % args, flush=True)
+        pass
 
 
 if __name__ == "__main__":
-    print("SUPERVISOR_TOKEN present:", bool(SUPERVISOR_TOKEN), flush=True)
-    controller_thread = threading.Thread(target=control_loop, daemon=True)
-    controller_thread.start()
-    server = ThreadingHTTPServer(("0.0.0.0", 8099), Handler)
-    print("WZ Energy Controller listening on port 8099", flush=True)
-    server.serve_forever()
+    print("SUPERVISOR_TOKEN present:", bool(TOKEN), flush=True)
+    threading.Thread(target=control_loop, daemon=True).start()
+    print("WZ Energy Controller listening on port %d" % PORT, flush=True)
+    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

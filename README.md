@@ -1,24 +1,27 @@
 # wz-ha-energy-controller
 
-Home Assistant add-on repository for linking Tibber Pulse, EcoFlow, and Akkudoktor EOS with a custom energy-control dashboard.
+Home Assistant app repository for a Tibber Pulse + EcoFlow zero feed-in controller (Nulleinspeisung).
 
-## Add-on
+## App: `wz-energy-controller`
 
-The `wz-energy-controller` app provides an Ingress dashboard and read-only discovery of matching Home Assistant entities. It exposes a Tibber/EcoFlow/EOS summary and entity tables.
+An Ingress dashboard shows a live energy-flow graph: PV, Powerstreams, the Delta batteries (with SOC), the Delta Pro AC inverter, the house and the grid.
 
-Control is disabled by default. The `enable_control` add-on option must remain false until control logic and service safety checks are implemented.
+### Zero feed-in
 
-## Control behavior
+Every `control_interval_seconds` the controller reads the Tibber meter and sets each Powerstream's `number.*_custom_load_power` so the net grid power settles at `grid_target_w`:
 
-The controller links Tibber live power/export data with EcoFlow battery limits:
+- Closed loop on the measured Powerstream output, so the Delta Pro / Delta Max AC inverters (which also feed the house) are accounted for automatically.
+- PV surplus beyond the output setpoint charges the batteries; a deficit is covered from the batteries.
+- Output is split across online Powerstreams by capacity. A Powerstream whose battery is at the minimum level only delivers its current PV power.
+- Switches each Powerstream to "Prioritize power supply" and raises (never lowers) the reserve limits to `minimum_battery_level` (at least 10 %).
+- Changes smaller than `deadband_w` are ignored.
+- If the Tibber reading or all Powerstreams are unavailable for 3 cycles, the setpoints fall back to 0 W.
 
-- Enforces a minimum battery reserve of 10% by default.
-- Limits the maximum EcoFlow charge level to 100% by default.
-- Uses measured export power to set an EcoFlow AC charging value when a matching number entity is available.
-- Blocks control writes when battery SOC or Tibber live power cannot be read.
-- Keeps `enable_control` disabled until the add-on is installed and configured.
+`enable_control` is off by default. In that dry-run mode the dashboard shows what would be sent (`set 180 → 200 W`) but nothing is written.
 
-The `minimum_battery_level` option cannot be lowered below 10%.
+### House consumption
+
+`house = grid_net + Powerstream output + (Delta AC out − Delta AC in)`
 
 ## Development
 
@@ -28,4 +31,4 @@ Run the dashboard locally:
 python3 wz-energy-controller/app.py
 ```
 
-Open `http://127.0.0.1:8099`. In a local shell, Home Assistant discovery is unavailable because `SUPERVISOR_TOKEN` is not set.
+Without `SUPERVISOR_TOKEN` the dashboard starts but reports an API error.
