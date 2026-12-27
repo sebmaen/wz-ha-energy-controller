@@ -13,6 +13,9 @@ PORT = 8099
 GAIN = 0.8  # damps oscillation caused by EcoFlow cloud latency
 RESUME_MARGIN = 4  # SOC points above the cutoff before the battery is used again
 MAX_BLOCKED_CYCLES = 3
+FAST_POLL_SECONDS = 2  # how often the meter entities are checked for a new reading
+MIN_CYCLE_SECONDS = 3
+SETTLE_SECONDS = 8  # the EcoFlow cloud needs this long to apply a command and report it back
 
 LOCK = threading.Lock()
 LATEST = {"ready": False}
@@ -40,6 +43,8 @@ def load_options():
         "priority_powerstream": raw.get("priority_powerstream") or "wohnzimmer_powerstream",
         "grid_charging_powerstream": raw.get("grid_charging_powerstream") or "powerstream_2",
         "grid_charging_cutoff_level": clamped(raw, "grid_charging_cutoff_level", 18, 10, 60),
+        "priority_battery": raw.get("priority_battery") or "delta_max",
+        "grid_charging_battery": raw.get("grid_charging_battery") or "delta_pro",
         "tibber_power_entity": raw.get("tibber_power_entity") or "sensor.tibber_pulse_bergstr_5c_leistung",
         "tibber_export_entity": raw.get("tibber_export_entity") or "sensor.tibber_pulse_bergstr_5c_einspeiseleistung",
     }
@@ -119,6 +124,7 @@ def read_powerstream(states, prefix):
         "battery_id": None,
         "planned_w": None,
         "battery_locked": False,
+        "soc_source": None,
     }
 
 
@@ -130,11 +136,15 @@ def read_battery(states, prefix):
     soc = num(states, sensor("battery_level"))
     if soc is None:
         soc = num(states, sensor("main_battery_level"))
+    online = text(states, sensor("status")) == "online"
+    if not online:
+        soc = None  # an offline device may still hold a stale value
     return {
         "id": prefix,
         "name": device_name(states, prefix),
-        "online": text(states, sensor("status")) == "online",
+        "online": online,
         "soc": soc,
+        "soc_source": "delta" if soc is not None else None,
         "ac_in_w": ac_in,
         "ac_out_w": ac_out,
         "min_entity": min_entity if min_entity in states else None,
@@ -142,21 +152,27 @@ def read_battery(states, prefix):
     }
 
 
-def pair_batteries(powerstreams, batteries):
-    # A Powerstream reports its attached battery's SOC, so equal SOC identifies the pair.
-    pairs = sorted(
-        (abs(p["soc"] - b["soc"]), p["id"], b["id"])
-        for p in powerstreams
-        for b in batteries
-        if p["online"] and b["online"] and p["soc"] is not None and b["soc"] is not None
-    )
-    used_ps, used_battery = set(), set()
-    for diff, ps_id, battery_id in pairs:
-        if diff > 2 or ps_id in used_ps or battery_id in used_battery:
+def pair_batteries(powerstreams, batteries, options):
+    """Pair by configured role, not by SOC, so the pairing holds while a Delta is offline.
+
+    Each pair shares one SOC: the Delta's own reading, or the Powerstream's when the Delta is offline.
+    """
+    for p in powerstreams:
+        p["soc"] = p["soc"] if p["online"] else None  # an offline Powerstream may hold a stale value
+        p["soc_source"] = "powerstream" if p["soc"] is not None else None
+    by_id = {b["id"]: b for b in batteries}
+    roles = ((options["priority_powerstream"], options["priority_battery"]),
+             (options["grid_charging_powerstream"], options["grid_charging_battery"]))
+    for ps_id, battery_id in roles:
+        p = next((u for u in powerstreams if u["id"] == ps_id), None)
+        b = by_id.get(battery_id)
+        if not p or not b:
             continue
-        next(p for p in powerstreams if p["id"] == ps_id)["battery_id"] = battery_id
-        used_ps.add(ps_id)
-        used_battery.add(battery_id)
+        p["battery_id"] = b["id"]
+        if b["soc"] is not None:
+            p["soc"], p["soc_source"] = b["soc"], "delta"
+        else:
+            b["soc"], b["soc_source"] = p["soc"], p["soc_source"]
 
 
 def build_snapshot(states, options):
@@ -165,7 +181,7 @@ def build_snapshot(states, options):
     net = None if imported is None else imported - exported
     powerstreams = [read_powerstream(states, p) for p in discover(states, "inverter_output_watts")]
     batteries = [read_battery(states, p) for p in discover(states, "ac_out_power")]
-    pair_batteries(powerstreams, batteries)
+    pair_batteries(powerstreams, batteries, options)
     supply = sum(p["out_w"] or 0.0 for p in powerstreams if p["online"])
     # Delta AC output feeds its own separate load; only AC input is drawn from the house circuit.
     delta_input = sum(b["ac_in_w"] for b in batteries if b["online"])
@@ -274,8 +290,11 @@ def run_cycle(state):
             p["planned_w"] = planned.get(p["id"])
             p["battery_locked"] = p["online"] and battery_locked(p, options, locked)
         if options["enable_control"]:
-            actions, errors = apply_targets(snapshot, planned, options)
-            warnings += errors
+            if time.monotonic() - state["last_write"] >= SETTLE_SECONDS:
+                actions, errors = apply_targets(snapshot, planned, options)
+                warnings += errors
+                if actions:
+                    state["last_write"] = time.monotonic()
             status = "active"
         else:
             status = "dry-run"
@@ -304,18 +323,34 @@ def run_cycle(state):
                 "warnings": warnings,
             },
         })
-    return options["control_interval_seconds"]
+
+
+def meter_stamp(options):
+    """Cheap change detector: a new meter reading shows up as a new last_updated."""
+    stamps = []
+    for entity in (options["tibber_power_entity"], options["tibber_export_entity"]):
+        try:
+            stamps.append(ha_request("/states/" + entity).get("last_updated"))
+        except Exception:
+            stamps.append(None)
+    return tuple(stamps)
 
 
 def control_loop():
-    state = {"blocked": 0, "locked": set()}
+    state = {"blocked": 0, "locked": set(), "last_write": float("-inf")}
+    last_run, last_stamp = float("-inf"), None
     while True:
-        try:
-            interval = run_cycle(state)
-        except Exception as error:
-            print("cycle failed:", error, flush=True)
-            interval = 15
-        time.sleep(interval)
+        options = load_options()
+        stamp = meter_stamp(options)
+        waited = time.monotonic() - last_run
+        # Run on every new meter reading; control_interval_seconds is only the fallback.
+        if waited >= options["control_interval_seconds"] or (stamp != last_stamp and waited >= MIN_CYCLE_SECONDS):
+            try:
+                run_cycle(state)
+            except Exception as error:
+                print("cycle failed:", error, flush=True)
+            last_run, last_stamp = time.monotonic(), stamp
+        time.sleep(FAST_POLL_SECONDS)
 
 
 PAGE = """<!doctype html>
@@ -423,7 +458,7 @@ function render(d) {
       edges += edge(top ? 'M90 97 V68' : 'M90 363 V392', b.ac_out_w, COLOR.ac, 122, top ? 86 : 382);
       nodes += box(90, loadY, 150, 52, b.name + ' load', watts(b.ac_out_w), '');
     }
-    const ac = b.ac_in_w || b.ac_out_w ? 'AC ↓' + Math.round(b.ac_in_w) + ' ↑' + Math.round(b.ac_out_w) + ' W' : (b.online ? 'AC idle' : '');
+    const ac = b.soc_source === 'powerstream' ? 'SOC via Powerstream' : (b.ac_in_w || b.ac_out_w ? 'AC ↓' + Math.round(b.ac_in_w) + ' ↑' + Math.round(b.ac_out_w) + ' W' : (b.online ? 'AC idle' : ''));
     nodes += box(90, rowY[i], 150, 66, b.name, b.soc == null ? '–' : Math.round(b.soc) + ' %', ac, {soc: b.soc, min: min, off: !b.online});
   });
 
@@ -458,7 +493,7 @@ async function refresh() {
   } catch (e) { document.getElementById('mode').textContent = 'Offline'; }
 }
 refresh();
-setInterval(refresh, 5000);
+setInterval(refresh, 3000);
 </script>
 </body>
 </html>
