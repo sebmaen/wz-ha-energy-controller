@@ -1,10 +1,13 @@
+import bisect
 import json
 import os
 import re
 import threading
 import time
+import urllib.parse
 import urllib.request
 from collections import deque
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TOKEN = os.getenv("SUPERVISOR_TOKEN", "")
@@ -22,6 +25,10 @@ SETTLE_SECONDS = 8  # the EcoFlow cloud needs this long to apply a command and r
 LOCK = threading.Lock()
 LATEST = {"ready": False}
 HISTORY = deque(maxlen=400)  # one point per control cycle, roughly the last hour
+SOLAR_PATH = "/data/solar_history.json"
+SOLAR_BUCKET = 300
+SOLAR_WINDOW = 24 * 3600
+SOLAR = {}  # bucket start (epoch s) -> [watt sum, sample count]
 
 
 def clamped(raw, key, default, low, high):
@@ -53,7 +60,7 @@ def load_options():
     }
 
 
-def ha_request(path, payload=None):
+def ha_request(path, payload=None, timeout=8):
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
         API + path,
@@ -61,7 +68,7 @@ def ha_request(path, payload=None):
         method="GET" if data is None else "POST",
         headers={"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(request, timeout=8) as response:
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         body = response.read()
         return json.loads(body) if body else None
 
@@ -270,6 +277,92 @@ def apply_targets(snapshot, targets, options):
     return actions, warnings
 
 
+def solar_add(now, watts):
+    """Caller holds LOCK. Returns True when a new bucket was opened."""
+    key = int(now // SOLAR_BUCKET) * SOLAR_BUCKET
+    opened = key not in SOLAR
+    entry = SOLAR.setdefault(key, [0.0, 0])
+    entry[0] += watts
+    entry[1] += 1
+    for old in [k for k in SOLAR if k < now - SOLAR_WINDOW]:
+        del SOLAR[old]
+    return opened
+
+
+def solar_save():
+    """Caller holds LOCK."""
+    try:
+        with open(SOLAR_PATH + ".tmp", "w", encoding="utf-8") as file:
+            json.dump(SOLAR, file)
+        os.replace(SOLAR_PATH + ".tmp", SOLAR_PATH)
+    except OSError as error:
+        print("solar history not saved:", error, flush=True)
+
+
+def solar_load():
+    try:
+        with open(SOLAR_PATH, encoding="utf-8") as file:
+            saved = json.load(file)
+        cutoff = time.time() - SOLAR_WINDOW
+        with LOCK:
+            SOLAR.update({int(k): v for k, v in saved.items() if int(k) >= cutoff})
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def parse_ts(value):
+    if isinstance(value, (int, float)):
+        return float(value)
+    return datetime.fromisoformat(value).timestamp()
+
+
+def solar_backfill():
+    """Fill buckets missing from the last 24 h (first start, add-on downtime) from the HA recorder."""
+    now = time.time()
+    states = fetch_states()
+    entities = [e for p in discover(states, "inverter_output_watts")
+                for e in ("sensor.%s_solar_1_watts" % p, "sensor.%s_solar_2_watts" % p) if e in states]
+    if not entities:
+        return
+    start = now - SOLAR_WINDOW
+    stamp = lambda t: urllib.parse.quote(time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(t)))
+    path = "/history/period/%s?filter_entity_id=%s&end_time=%s&minimal_response&no_attributes" % (
+        stamp(start), ",".join(entities), stamp(now))
+    series = []
+    for rows in ha_request(path, timeout=90) or []:
+        points = []
+        for row in rows:
+            try:
+                value = float(row["state"])
+            except (KeyError, TypeError, ValueError):
+                value = 0.0
+            points.append((parse_ts(row.get("last_changed") or row.get("lu") or start), value))
+        series.append(([t for t, _ in points], [v for _, v in points]))
+    current = int(now // SOLAR_BUCKET) * SOLAR_BUCKET
+    first = (int(start // SOLAR_BUCKET) + 1) * SOLAR_BUCKET
+    with LOCK:
+        for key in range(first, current, SOLAR_BUCKET):
+            if key in SOLAR:
+                continue
+            total = 0.0
+            for times, values in series:
+                samples = []
+                for step in range(5):
+                    index = bisect.bisect_right(times, key + 30 + 60 * step) - 1
+                    samples.append(values[index] if index >= 0 else 0.0)
+                total += sum(samples) / len(samples)
+            SOLAR[key] = [total, 1]
+        solar_save()
+
+
+def solar_startup():
+    solar_load()
+    try:
+        solar_backfill()
+    except Exception as error:
+        print("solar backfill failed:", error, flush=True)
+
+
 def run_cycle(state):
     options = load_options()
     snapshot = {"grid": {"net_w": None, "import_w": None, "export_w": None}, "house_w": None,
@@ -342,6 +435,8 @@ def run_cycle(state):
                 "house_w": snapshot["house_w"],
                 "wrote": any("->" in a for a in actions),
             })
+            if solar_add(time.time(), sum(p["pv_w"] for p in online)):
+                solar_save()
 
 
 def meter_stamp(options):
@@ -418,6 +513,10 @@ PAGE = """<!doctype html>
   <div class="card">
     <div class="legend"><span><i style="background:#c0504d"></i>Grid (Tibber)</span><span><i style="background:#2f6fdb"></i>Powerstream output</span><span><i style="background:#8a97c4"></i>Setpoint sent</span><span>● write</span><span>- - grid target</span><span>last 10 min</span></div>
     <svg id="chart" viewBox="0 0 800 220" role="img" aria-label="Regulation history"></svg>
+  </div>
+  <div class="card">
+    <div class="legend"><span><i style="background:#d99a00"></i>Solar input (all Powerstreams, 5 min average)</span><span>last 24 h</span><span id="solarkwh"></span></div>
+    <svg id="solar" viewBox="0 0 800 200" role="img" aria-label="Solar history"></svg>
   </div>
   <div class="card">
     <div class="kpis" id="kpis"></div>
@@ -505,6 +604,7 @@ function render(d) {
   document.getElementById('kpis').innerHTML =
     kpi('Grid now', net == null ? '–' : (net >= 0 ? '+' : '') + Math.round(net) + ' W') +
     kpi('Grid target', '+' + (ctl.target_grid_w || 0) + ' W') +
+    kpi('Solar now', Math.round(ps.filter(p => p.online).reduce((s, p) => s + (p.pv_w || 0), 0)) + ' W') +
     kpi('Powerstream out', Math.round(out) + (ctl.status === 'dry-run' || ctl.status === 'active' ? ' → ' + plan : '') + ' W') +
     kpi('Min. battery', min + ' %');
   const warnings = ctl.warnings || [];
@@ -514,12 +614,14 @@ function render(d) {
 
 async function refresh() {
   try {
-    const [d, h] = await Promise.all([
+    const [d, h, sol] = await Promise.all([
       fetch('api/status', {cache: 'no-store'}).then(r => r.json()),
-      fetch('api/history', {cache: 'no-store'}).then(r => r.json())
+      fetch('api/history', {cache: 'no-store'}).then(r => r.json()),
+      fetch('api/solar', {cache: 'no-store'}).then(r => r.json())
     ]);
     if (d.ready) render(d);
     drawChart(h, d.control ? d.control.target_grid_w : 0);
+    drawSolar(sol);
   } catch (e) { document.getElementById('mode').textContent = 'Offline'; }
 }
 
@@ -557,6 +659,37 @@ function drawChart(h, target) {
   });
   svg.innerHTML = s;
 }
+function drawSolar(data) {
+  const svg = document.getElementById('solar');
+  const W = 800, H = 200, L = 46, R = 12, T = 12, B = 26, SPAN = 86400, BUCKET = 300;
+  if (!data || !data.length) { svg.innerHTML = '<text class="axis" x="400" y="100" text-anchor="middle">collecting data…</text>'; return; }
+  const tEnd = Math.floor(Date.now() / 1000), tStart = tEnd - SPAN;
+  const pts = data.filter(p => p[0] + BUCKET > tStart);
+  const peak = Math.max(0, ...pts.map(p => p[1]));
+  const tick = peak > 1500 ? 500 : peak > 600 ? 200 : peak > 250 ? 100 : 50;
+  const hi = Math.ceil(Math.max(peak, 1) / tick) * tick;
+  const x = t => L + (Math.max(t, tStart) - tStart) / SPAN * (W - L - R);
+  const y = v => T + (hi - v) / hi * (H - T - B);
+  let s = '';
+  for (let v = 0; v <= hi; v += tick) {
+    s += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + y(v) + '" y2="' + y(v) + '" stroke="' + (v === 0 ? '#9aa8a0' : '#e3e9e2') + '"/>' +
+         '<text class="axis" x="' + (L - 6) + '" y="' + (y(v) + 4) + '" text-anchor="end">' + v + '</text>';
+  }
+  let line = '', area = '';
+  pts.forEach((p, i) => {
+    const x0 = x(p[0]).toFixed(1), x1 = x(p[0] + BUCKET).toFixed(1), yy = y(p[1]).toFixed(1);
+    line += (i === 0 ? 'M' : ' L') + x0 + ' ' + yy + ' L' + x1 + ' ' + yy;
+  });
+  area = line + ' L' + x(pts[pts.length - 1][0] + BUCKET).toFixed(1) + ' ' + y(0) + ' L' + x(pts[0][0]).toFixed(1) + ' ' + y(0) + ' Z';
+  s += '<path d="' + area + '" fill="#d99a00" opacity=".22"/><path d="' + line + '" fill="none" stroke="#d99a00" stroke-width="1.8" stroke-linejoin="round"/>';
+  const d = new Date(tEnd * 1000);
+  d.setMinutes(0, 0, 0); d.setHours(Math.floor(d.getHours() / 4) * 4);
+  for (let t = Math.floor(d.getTime() / 1000); t > tStart; t -= 4 * 3600) {
+    s += '<text class="axis" x="' + x(t) + '" y="' + (H - 6) + '" text-anchor="middle">' + new Date(t * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) + '</text>';
+  }
+  svg.innerHTML = s;
+  document.getElementById('solarkwh').textContent = (pts.reduce((a, p) => a + p[1] * BUCKET, 0) / 3.6e6).toFixed(2) + ' kWh in 24 h';
+}
 refresh();
 setInterval(refresh, 3000);
 </script>
@@ -585,6 +718,10 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 body = json.dumps(list(HISTORY)).encode("utf-8")
             self.respond(body, "application/json")
+        elif path == "/api/solar":
+            with LOCK:
+                body = json.dumps([[k, v[0] / v[1]] for k, v in sorted(SOLAR.items()) if v[1]]).encode("utf-8")
+            self.respond(body, "application/json")
         else:
             self.respond(b'{"error": "not found"}', "application/json", 404)
 
@@ -594,6 +731,7 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     print("SUPERVISOR_TOKEN present:", bool(TOKEN), flush=True)
+    threading.Thread(target=solar_startup, daemon=True).start()
     threading.Thread(target=control_loop, daemon=True).start()
     print("WZ Energy Controller listening on port %d" % PORT, flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

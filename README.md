@@ -6,6 +6,8 @@ Home Assistant app repository for a Tibber Pulse + EcoFlow zero feed-in controll
 
 An Ingress dashboard shows a live energy-flow graph: PV, Powerstreams, the Delta batteries (with SOC), the Delta Pro AC inverter, the house and the grid.
 
+Below the graph: a 10-minute regulation chart (grid, Powerstream output, setpoints, writes; `/api/history`) and a 24-hour solar chart (`/api/solar`, 5-minute averages). Solar history is kept in `/data/solar_history.json` and gaps are backfilled from the Home Assistant recorder on start.
+
 ### Zero feed-in
 
 The controller checks the Tibber entities every 2 s and runs a control cycle as soon as a new reading arrives (`control_interval_seconds` is only the fallback when none arrives). After a write it waits 8 s for the EcoFlow cloud to apply the change before writing again. Each cycle sets each Powerstream's `number.*_custom_load_power` so the net grid power settles at `grid_target_w`:
