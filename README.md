@@ -15,7 +15,7 @@ The controller checks the Tibber entities every 2 s and runs a control cycle as 
 - One Powerstream at a time: `priority_powerstream` (the Delta Max one) serves the load; the other only takes what the first cannot deliver (battery at the minimum level, or demand above its maximum). A second unit is not started for less than `deadband_w`.
 - A Powerstream whose battery is at the minimum level only passes through its current PV power.
 - Each Powerstream is paired with its Delta by role (`priority_battery`, `grid_charging_battery`). They share one SOC: the Delta's own reading, or the Powerstream's while the Delta is offline.
-- `grid_charging_powerstream` (the Delta Pro one) never discharges its battery at or below `grid_charging_cutoff_level` (18 %), because the Delta Pro recharges itself from the house at 15 % and discharging would create a loop. It is used again once the battery is 4 points above the cutoff; PV still passes through meanwhile.
+- `grid_charging_powerstream` (the Delta Pro one) never discharges its battery at or below `grid_charging_cutoff_level` (18 %), because the Delta Pro recharges itself from the house at 15 % and discharging would create a loop. It is used again once the battery is 4 points above the cutoff; PV still passes through meanwhile. It is also locked for as long as the Delta Pro charges from the house (net AC input above 100 W), at any SOC.
 - Switches each Powerstream to "Prioritize power supply" and raises (never lowers) the reserve limits to `minimum_battery_level` (at least 10 %).
 - Changes smaller than `deadband_w` are ignored.
 - If the Tibber reading or all Powerstreams are unavailable for 3 cycles, the setpoints fall back to 0 W.

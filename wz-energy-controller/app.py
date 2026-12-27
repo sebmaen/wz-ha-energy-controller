@@ -12,6 +12,7 @@ OPTIONS_PATH = "/data/options.json"
 PORT = 8099
 GAIN = 0.8  # damps oscillation caused by EcoFlow cloud latency
 RESUME_MARGIN = 4  # SOC points above the cutoff before the battery is used again
+CHARGE_LOCK_W = 100  # net AC charging power above which the Delta counts as charging from the house
 MAX_BLOCKED_CYCLES = 3
 FAST_POLL_SECONDS = 2  # how often the meter entities are checked for a new reading
 MIN_CYCLE_SECONDS = 3
@@ -193,18 +194,23 @@ def build_snapshot(states, options):
     }
 
 
-def update_locks(state, powerstreams, options):
-    """Keep the grid-charging battery's Powerstream off until it has recovered, to avoid a charge/discharge loop."""
+def update_locks(state, powerstreams, batteries, options):
+    """Keep the grid-charging battery's Powerstream off while it is low or charging from the house, to avoid a loop."""
     target = options["grid_charging_powerstream"]
     cutoff = options["grid_charging_cutoff_level"]
+    charging = False
     for p in powerstreams:
-        if p["id"] != target or p["soc"] is None:
+        if p["id"] != target:
+            continue
+        b = next((x for x in batteries if x["id"] == p["battery_id"]), None)
+        charging = bool(b and b["online"] and b["ac_in_w"] - b["ac_out_w"] > CHARGE_LOCK_W)
+        if p["soc"] is None:
             continue
         if p["soc"] <= cutoff:
             state["locked"].add(target)
         elif p["soc"] >= cutoff + RESUME_MARGIN:
             state["locked"].discard(target)
-    return state["locked"]
+    return state["locked"] | ({target} if charging else set())
 
 
 def battery_locked(unit, options, locked):
@@ -284,7 +290,7 @@ def run_cycle(state):
 
     if connected and blocker is None:
         state["blocked"] = 0
-        locked = update_locks(state, snapshot["powerstreams"], options)
+        locked = update_locks(state, snapshot["powerstreams"], snapshot["batteries"], options)
         planned = plan_targets(units, net, options, locked)
         for p in snapshot["powerstreams"]:
             p["planned_w"] = planned.get(p["id"])
