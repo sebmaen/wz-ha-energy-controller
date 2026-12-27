@@ -498,6 +498,7 @@ PAGE = """<!doctype html>
   .lbl { font-size:12px; font-weight:600; text-anchor:middle; fill:#33433a; paint-order:stroke; stroke:#fff; stroke-width:4px; }
   .flow { stroke-dasharray:7 6; animation:dash .8s linear infinite; }
   .axis { font-size:11px; fill:var(--muted); }
+  svg.zoom { cursor:grab; touch-action:pan-y; user-select:none; }
   .legend { display:flex; gap:16px; font-size:12px; color:var(--muted); margin:0 0 6px 6px; flex-wrap:wrap; }
   .legend i { display:inline-block; width:14px; height:3px; margin-right:5px; vertical-align:middle; }
   @keyframes dash { to { stroke-dashoffset:-13; } }
@@ -511,12 +512,12 @@ PAGE = """<!doctype html>
 <main>
   <div class="card"><svg id="graph" viewBox="0 0 800 460" role="img" aria-label="Energy flow"></svg></div>
   <div class="card">
-    <div class="legend"><span><i style="background:#c0504d"></i>Grid (Tibber)</span><span><i style="background:#2f6fdb"></i>Powerstream output</span><span><i style="background:#8a97c4"></i>Setpoint sent</span><span>● write</span><span>- - grid target</span><span>last 10 min</span></div>
-    <svg id="chart" viewBox="0 0 800 220" role="img" aria-label="Regulation history"></svg>
+    <div class="legend"><span><i style="background:#c0504d"></i>Grid (Tibber)</span><span><i style="background:#2f6fdb"></i>Powerstream output</span><span><i style="background:#8a97c4"></i>Setpoint sent</span><span>● write</span><span>- - grid target</span><span id="chartspan"></span><span>wheel: zoom, drag: pan, double-click: reset</span></div>
+    <svg id="chart" class="zoom" viewBox="0 0 800 220" role="img" aria-label="Regulation history"></svg>
   </div>
   <div class="card">
-    <div class="legend"><span><i style="background:#d99a00"></i>Solar input (all Powerstreams, 5 min average)</span><span>last 24 h</span><span id="solarkwh"></span></div>
-    <svg id="solar" viewBox="0 0 800 200" role="img" aria-label="Solar history"></svg>
+    <div class="legend"><span><i style="background:#d99a00"></i>Solar input (all Powerstreams, 5 min average)</span><span id="solarspan"></span><span id="solarkwh"></span><span>wheel: zoom, drag: pan, double-click: reset</span></div>
+    <svg id="solar" class="zoom" viewBox="0 0 800 200" role="img" aria-label="Solar history"></svg>
   </div>
   <div class="card">
     <div class="kpis" id="kpis"></div>
@@ -527,6 +528,52 @@ PAGE = """<!doctype html>
 const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const watts = v => v == null ? '–' : Math.round(v) + ' W';
 const COLOR = {solar:'#d99a00', battery:'#2f6fdb', import:'#c0504d', export:'#2e9b5f', ac:'#7a4fc4'};
+const PAD_L = 46, PAD_R = 12;
+const cache = {};
+// end: absolute window end in epoch s, null follows live data
+const views = {
+  chart: {span: 600, initial: 600, min: 30, limit: 600, end: null, tEnd: null},
+  solar: {span: 86400, initial: 86400, min: 1800, limit: 86400, end: null, tEnd: null}
+};
+
+function viewWindow(vw, tEnd) {
+  vw.span = Math.max(vw.min, Math.min(vw.span, vw.limit));
+  const end = vw.end == null ? tEnd : Math.max(tEnd - vw.limit + vw.span, Math.min(vw.end, tEnd));
+  vw.end = end >= tEnd - 1 ? null : end;
+  return [end - vw.span, end];
+}
+
+function spanLabel(vw) {
+  const s = vw.span, t = s >= 3600 ? (Math.round(s / 360) / 10) + ' h' : s >= 60 ? Math.round(s / 60) + ' min' : Math.round(s) + ' s';
+  return (vw.end == null ? 'last ' : 'window ') + t;
+}
+
+function attachZoom(id, redraw) {
+  const svg = document.getElementById(id), vw = views[id];
+  const frac = e => { const r = svg.getBoundingClientRect(); return Math.max(0, Math.min(1, ((e.clientX - r.left) / r.width * 800 - PAD_L) / (800 - PAD_L - PAD_R))); };
+  svg.addEventListener('wheel', e => {
+    if (vw.tEnd == null) return;
+    e.preventDefault();
+    const f = frac(e), anchor = viewWindow(vw, vw.tEnd)[0] + f * vw.span;
+    vw.span = Math.max(vw.min, Math.min(vw.limit, vw.span * (e.deltaY < 0 ? 0.8 : 1.25)));
+    vw.end = anchor + (1 - f) * vw.span;
+    redraw();
+  }, {passive: false});
+  let lastX = null;
+  svg.addEventListener('pointerdown', e => { lastX = e.clientX; svg.setPointerCapture(e.pointerId); });
+  svg.addEventListener('pointermove', e => {
+    if (lastX == null || vw.tEnd == null) return;
+    const r = svg.getBoundingClientRect();
+    const dt = -(e.clientX - lastX) / r.width * 800 / (800 - PAD_L - PAD_R) * vw.span;
+    lastX = e.clientX;
+    vw.end = viewWindow(vw, vw.tEnd)[1] + dt;
+    redraw();
+  });
+  const release = () => { lastX = null; };
+  svg.addEventListener('pointerup', release);
+  svg.addEventListener('pointercancel', release);
+  svg.addEventListener('dblclick', () => { vw.span = vw.initial; vw.end = null; redraw(); });
+}
 
 function box(cx, cy, w, h, title, main, sub, o) {
   o = o || {};
@@ -620,20 +667,24 @@ async function refresh() {
       fetch('api/solar', {cache: 'no-store'}).then(r => r.json())
     ]);
     if (d.ready) render(d);
-    drawChart(h, d.control ? d.control.target_grid_w : 0);
-    drawSolar(sol);
+    cache.h = h; cache.target = d.control ? d.control.target_grid_w : 0; cache.sol = sol;
+    drawChart(cache.h, cache.target);
+    drawSolar(cache.sol);
   } catch (e) { document.getElementById('mode').textContent = 'Offline'; }
 }
 
 function drawChart(h, target) {
   const svg = document.getElementById('chart');
-  const W = 800, H = 220, L = 46, R = 12, T = 12, B = 26, SPAN = 600;
+  const W = 800, H = 220, L = PAD_L, R = PAD_R, T = 12, B = 26;
   if (!h || h.length < 2) { svg.innerHTML = '<text class="axis" x="400" y="110" text-anchor="middle">collecting data…</text>'; return; }
-  const tEnd = h[h.length - 1].t, tStart = tEnd - SPAN;
-  const pts = h.filter(p => p.t >= tStart);
+  const tEnd = h[h.length - 1].t, vw = views.chart;
+  vw.tEnd = tEnd; vw.limit = Math.max(600, tEnd - h[0].t);
+  const [tStart, winEnd] = viewWindow(vw, tEnd), SPAN = vw.span;
+  document.getElementById('chartspan').textContent = spanLabel(vw);
+  const pts = h.filter(p => p.t >= tStart - 60 && p.t <= winEnd);
   const vals = pts.flatMap(p => [p.grid_w, p.out_w, p.set_w]).filter(v => v != null);
   const lo = Math.min(0, target, ...vals) - 10, hi = Math.max(50, target, ...vals) + 10;
-  const x = t => L + (t - tStart) / SPAN * (W - L - R);
+  const x = t => L + (Math.min(Math.max(t, tStart), winEnd) - tStart) / SPAN * (W - L - R);
   const y = v => T + (hi - v) / (hi - lo) * (H - T - B);
   const step = (key, color, width) => {
     let d = '', prev = null;
@@ -642,7 +693,7 @@ function drawChart(h, target) {
       d += prev == null ? 'M' + x(p.t).toFixed(1) + ' ' + y(p[key]).toFixed(1) : ' H' + x(p.t).toFixed(1) + ' V' + y(p[key]).toFixed(1);
       prev = p[key];
     });
-    d += prev == null ? '' : ' H' + x(tEnd).toFixed(1);
+    d += prev == null ? '' : ' H' + x(winEnd).toFixed(1);
     return '<path d="' + d + '" fill="none" stroke="' + color + '" stroke-width="' + width + '" stroke-linejoin="round"/>';
   };
   let s = '';
@@ -653,22 +704,28 @@ function drawChart(h, target) {
   }
   s += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + y(target) + '" y2="' + y(target) + '" stroke="#c0504d" stroke-dasharray="4 4" opacity=".6"/>';
   s += step('set_w', '#8a97c4', 1.5) + step('out_w', '#2f6fdb', 2.5) + step('grid_w', '#c0504d', 2.5);
-  pts.filter(p => p.wrote).forEach(p => { s += '<circle cx="' + x(p.t) + '" cy="' + y(p.out_w) + '" r="4" fill="#2f6fdb" stroke="#fff" stroke-width="1.5"/>'; });
-  [0, 2, 4, 6, 8, 10].forEach(m => {
-    s += '<text class="axis" x="' + x(tEnd - m * 60) + '" y="' + (H - 6) + '" text-anchor="middle">' + (m === 0 ? 'now' : '-' + m + ' min') + '</text>';
-  });
+  pts.filter(p => p.wrote && p.t >= tStart).forEach(p => { s += '<circle cx="' + x(p.t) + '" cy="' + y(p.out_w) + '" r="4" fill="#2f6fdb" stroke="#fff" stroke-width="1.5"/>'; });
+  const stepS = [10, 30, 60, 120, 300, 600, 1200].find(n => SPAN / n <= 6) || 1200;
+  for (let m = Math.ceil((tEnd - winEnd) / stepS); tEnd - m * stepS >= tStart; m++) {
+    const label = m === 0 ? 'now' : '-' + (stepS < 60 ? m * stepS + ' s' : m * stepS / 60 + ' min');
+    s += '<text class="axis" x="' + x(tEnd - m * stepS) + '" y="' + (H - 6) + '" text-anchor="middle">' + label + '</text>';
+  }
   svg.innerHTML = s;
 }
 function drawSolar(data) {
   const svg = document.getElementById('solar');
-  const W = 800, H = 200, L = 46, R = 12, T = 12, B = 26, SPAN = 86400, BUCKET = 300;
+  const W = 800, H = 200, L = PAD_L, R = PAD_R, T = 12, B = 26, BUCKET = 300;
   if (!data || !data.length) { svg.innerHTML = '<text class="axis" x="400" y="100" text-anchor="middle">collecting data…</text>'; return; }
-  const tEnd = Math.floor(Date.now() / 1000), tStart = tEnd - SPAN;
-  const pts = data.filter(p => p[0] + BUCKET > tStart);
+  const tEnd = Math.floor(Date.now() / 1000), vw = views.solar;
+  vw.tEnd = tEnd;
+  const [tStart, winEnd] = viewWindow(vw, tEnd), SPAN = vw.span;
+  document.getElementById('solarspan').textContent = spanLabel(vw);
+  const pts = data.filter(p => p[0] + BUCKET > tStart && p[0] < winEnd);
+  if (!pts.length) { svg.innerHTML = ''; return; }
   const peak = Math.max(0, ...pts.map(p => p[1]));
   const tick = peak > 1500 ? 500 : peak > 600 ? 200 : peak > 250 ? 100 : 50;
   const hi = Math.ceil(Math.max(peak, 1) / tick) * tick;
-  const x = t => L + (Math.max(t, tStart) - tStart) / SPAN * (W - L - R);
+  const x = t => L + (Math.min(Math.max(t, tStart), winEnd) - tStart) / SPAN * (W - L - R);
   const y = v => T + (hi - v) / hi * (H - T - B);
   let s = '';
   for (let v = 0; v <= hi; v += tick) {
@@ -682,14 +739,16 @@ function drawSolar(data) {
   });
   area = line + ' L' + x(pts[pts.length - 1][0] + BUCKET).toFixed(1) + ' ' + y(0) + ' L' + x(pts[0][0]).toFixed(1) + ' ' + y(0) + ' Z';
   s += '<path d="' + area + '" fill="#d99a00" opacity=".22"/><path d="' + line + '" fill="none" stroke="#d99a00" stroke-width="1.8" stroke-linejoin="round"/>';
-  const d = new Date(tEnd * 1000);
-  d.setMinutes(0, 0, 0); d.setHours(Math.floor(d.getHours() / 4) * 4);
-  for (let t = Math.floor(d.getTime() / 1000); t > tStart; t -= 4 * 3600) {
+  const stepS = [900, 1800, 3600, 7200, 14400].find(n => SPAN / n <= 7) || 14400;
+  const tz = -new Date().getTimezoneOffset() * 60;
+  for (let t = Math.floor((winEnd + tz) / stepS) * stepS - tz; t > tStart; t -= stepS) {
     s += '<text class="axis" x="' + x(t) + '" y="' + (H - 6) + '" text-anchor="middle">' + new Date(t * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) + '</text>';
   }
   svg.innerHTML = s;
   document.getElementById('solarkwh').textContent = (pts.reduce((a, p) => a + p[1] * BUCKET, 0) / 3.6e6).toFixed(2) + ' kWh in 24 h';
 }
+attachZoom('chart', () => drawChart(cache.h, cache.target));
+attachZoom('solar', () => drawSolar(cache.sol));
 refresh();
 setInterval(refresh, 3000);
 </script>
