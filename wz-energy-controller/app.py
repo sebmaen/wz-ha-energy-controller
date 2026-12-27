@@ -4,6 +4,7 @@ import re
 import threading
 import time
 import urllib.request
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TOKEN = os.getenv("SUPERVISOR_TOKEN", "")
@@ -20,6 +21,7 @@ SETTLE_SECONDS = 8  # the EcoFlow cloud needs this long to apply a command and r
 
 LOCK = threading.Lock()
 LATEST = {"ready": False}
+HISTORY = deque(maxlen=400)  # one point per control cycle, roughly the last hour
 
 
 def clamped(raw, key, default, low, high):
@@ -329,6 +331,17 @@ def run_cycle(state):
                 "warnings": warnings,
             },
         })
+        if connected:
+            online = [p for p in snapshot["powerstreams"] if p["online"]]
+            HISTORY.append({
+                "t": int(time.time()),
+                "grid_w": net,
+                "out_w": sum(p["out_w"] or 0.0 for p in online),
+                "set_w": sum(p["setpoint_w"] or 0.0 for p in online),
+                "plan_w": sum(planned.values()) if planned else None,
+                "house_w": snapshot["house_w"],
+                "wrote": any("->" in a for a in actions),
+            })
 
 
 def meter_stamp(options):
@@ -389,6 +402,9 @@ PAGE = """<!doctype html>
   .node.off { opacity:.45; }
   .lbl { font-size:12px; font-weight:600; text-anchor:middle; fill:#33433a; paint-order:stroke; stroke:#fff; stroke-width:4px; }
   .flow { stroke-dasharray:7 6; animation:dash .8s linear infinite; }
+  .axis { font-size:11px; fill:var(--muted); }
+  .legend { display:flex; gap:16px; font-size:12px; color:var(--muted); margin:0 0 6px 6px; flex-wrap:wrap; }
+  .legend i { display:inline-block; width:14px; height:3px; margin-right:5px; vertical-align:middle; }
   @keyframes dash { to { stroke-dashoffset:-13; } }
 </style>
 </head>
@@ -399,6 +415,10 @@ PAGE = """<!doctype html>
 </header>
 <main>
   <div class="card"><svg id="graph" viewBox="0 0 800 460" role="img" aria-label="Energy flow"></svg></div>
+  <div class="card">
+    <div class="legend"><span><i style="background:#c0504d"></i>Grid (Tibber)</span><span><i style="background:#2f6fdb"></i>Powerstream output</span><span><i style="background:#8a97c4"></i>Setpoint sent</span><span>● write</span><span>- - grid target</span><span>last 10 min</span></div>
+    <svg id="chart" viewBox="0 0 800 220" role="img" aria-label="Regulation history"></svg>
+  </div>
   <div class="card">
     <div class="kpis" id="kpis"></div>
     <div id="warnings"></div>
@@ -494,9 +514,48 @@ function render(d) {
 
 async function refresh() {
   try {
-    const d = await (await fetch('api/status', {cache: 'no-store'})).json();
+    const [d, h] = await Promise.all([
+      fetch('api/status', {cache: 'no-store'}).then(r => r.json()),
+      fetch('api/history', {cache: 'no-store'}).then(r => r.json())
+    ]);
     if (d.ready) render(d);
+    drawChart(h, d.control ? d.control.target_grid_w : 0);
   } catch (e) { document.getElementById('mode').textContent = 'Offline'; }
+}
+
+function drawChart(h, target) {
+  const svg = document.getElementById('chart');
+  const W = 800, H = 220, L = 46, R = 12, T = 12, B = 26, SPAN = 600;
+  if (!h || h.length < 2) { svg.innerHTML = '<text class="axis" x="400" y="110" text-anchor="middle">collecting data…</text>'; return; }
+  const tEnd = h[h.length - 1].t, tStart = tEnd - SPAN;
+  const pts = h.filter(p => p.t >= tStart);
+  const vals = pts.flatMap(p => [p.grid_w, p.out_w, p.set_w]).filter(v => v != null);
+  const lo = Math.min(0, target, ...vals) - 10, hi = Math.max(50, target, ...vals) + 10;
+  const x = t => L + (t - tStart) / SPAN * (W - L - R);
+  const y = v => T + (hi - v) / (hi - lo) * (H - T - B);
+  const step = (key, color, width) => {
+    let d = '', prev = null;
+    pts.forEach(p => {
+      if (p[key] == null) return;
+      d += prev == null ? 'M' + x(p.t).toFixed(1) + ' ' + y(p[key]).toFixed(1) : ' H' + x(p.t).toFixed(1) + ' V' + y(p[key]).toFixed(1);
+      prev = p[key];
+    });
+    d += prev == null ? '' : ' H' + x(tEnd).toFixed(1);
+    return '<path d="' + d + '" fill="none" stroke="' + color + '" stroke-width="' + width + '" stroke-linejoin="round"/>';
+  };
+  let s = '';
+  const tick = (hi - lo) > 300 ? 100 : 50;
+  for (let v = Math.ceil(lo / tick) * tick; v <= hi; v += tick) {
+    s += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + y(v) + '" y2="' + y(v) + '" stroke="' + (v === 0 ? '#9aa8a0' : '#e3e9e2') + '"/>' +
+         '<text class="axis" x="' + (L - 6) + '" y="' + (y(v) + 4) + '" text-anchor="end">' + v + '</text>';
+  }
+  s += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + y(target) + '" y2="' + y(target) + '" stroke="#c0504d" stroke-dasharray="4 4" opacity=".6"/>';
+  s += step('set_w', '#8a97c4', 1.5) + step('out_w', '#2f6fdb', 2.5) + step('grid_w', '#c0504d', 2.5);
+  pts.filter(p => p.wrote).forEach(p => { s += '<circle cx="' + x(p.t) + '" cy="' + y(p.out_w) + '" r="4" fill="#2f6fdb" stroke="#fff" stroke-width="1.5"/>'; });
+  [0, 2, 4, 6, 8, 10].forEach(m => {
+    s += '<text class="axis" x="' + x(tEnd - m * 60) + '" y="' + (H - 6) + '" text-anchor="middle">' + (m === 0 ? 'now' : '-' + m + ' min') + '</text>';
+  });
+  svg.innerHTML = s;
 }
 refresh();
 setInterval(refresh, 3000);
@@ -521,6 +580,10 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/status":
             with LOCK:
                 body = json.dumps(LATEST).encode("utf-8")
+            self.respond(body, "application/json")
+        elif path == "/api/history":
+            with LOCK:
+                body = json.dumps(list(HISTORY)).encode("utf-8")
             self.respond(body, "application/json")
         else:
             self.respond(b'{"error": "not found"}', "application/json", 404)
