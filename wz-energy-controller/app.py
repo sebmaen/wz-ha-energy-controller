@@ -500,6 +500,27 @@ def run_cycle(state):
                 opened = bucket_add(SOC, time.time(), overall_soc) or opened
             if opened:
                 history_save()
+    if connected:
+        publish_sensors(snapshot)
+
+
+def publish_sensors(snapshot):
+    """Expose values EOS Connect reads from Home Assistant; REST-created states need no entity registry."""
+    sensors = (
+        ("sensor.wz_overall_soc", snapshot["overall"]["soc"], 1, "WZ overall battery SoC", "%", "battery"),
+        ("sensor.wz_house_power", snapshot["house_w"], 0, "WZ house power", "W", "power"),
+    )
+    for entity, value, digits, name, unit, device_class in sensors:
+        if value is None:
+            continue
+        try:
+            ha_request("/states/" + entity, {
+                "state": str(round(value, digits)),
+                "attributes": {"friendly_name": name, "unit_of_measurement": unit,
+                               "device_class": device_class, "state_class": "measurement"},
+            })
+        except Exception as error:
+            print("publishing %s failed: %s" % (entity, error), flush=True)
 
 
 def meter_stamp(options):

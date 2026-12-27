@@ -10,6 +10,8 @@ Below the graph: a 10-minute regulation chart (grid, Powerstream output, setpoin
 
 "Overall SoC" weights each Delta by its capacity (`priority_battery_capacity_wh`, default 2016 Wh; `grid_charging_battery_capacity_wh`, default 3600 Wh). Offline batteries are left out and listed.
 
+Every cycle the app also publishes `sensor.wz_overall_soc` (%) and `sensor.wz_house_power` (W) to Home Assistant, e.g. as battery SoC and load inputs for EOS Connect.
+
 ### Zero feed-in
 
 The controller checks the Tibber entities every 2 s and runs a control cycle as soon as a new reading arrives (`control_interval_seconds` is only the fallback when none arrives). After a write it waits 8 s for the EcoFlow cloud to apply the change before writing again. Each cycle sets each Powerstream's `number.*_custom_load_power` so the net grid power settles at `grid_target_w`:
