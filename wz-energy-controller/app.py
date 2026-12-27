@@ -55,6 +55,8 @@ def load_options():
         "grid_charging_cutoff_level": clamped(raw, "grid_charging_cutoff_level", 18, 10, 60),
         "priority_battery": raw.get("priority_battery") or "delta_max",
         "grid_charging_battery": raw.get("grid_charging_battery") or "delta_pro",
+        "priority_battery_capacity_wh": clamped(raw, "priority_battery_capacity_wh", 2016, 100, 20000),
+        "grid_charging_battery_capacity_wh": clamped(raw, "grid_charging_battery_capacity_wh", 3600, 100, 20000),
         "tibber_power_entity": raw.get("tibber_power_entity") or "sensor.tibber_pulse_bergstr_5c_leistung",
         "tibber_export_entity": raw.get("tibber_export_entity") or "sensor.tibber_pulse_bergstr_5c_einspeiseleistung",
     }
@@ -192,6 +194,20 @@ def build_snapshot(states, options):
     powerstreams = [read_powerstream(states, p) for p in discover(states, "inverter_output_watts")]
     batteries = [read_battery(states, p) for p in discover(states, "ac_out_power")]
     pair_batteries(powerstreams, batteries, options)
+    capacity = {options["priority_battery"]: options["priority_battery_capacity_wh"],
+                options["grid_charging_battery"]: options["grid_charging_battery_capacity_wh"]}
+    for b in batteries:
+        b["capacity_wh"] = capacity.get(b["id"])
+    sized = [b for b in batteries if b["capacity_wh"]]
+    known = [b for b in sized if b["soc"] is not None]
+    known_wh = sum(b["capacity_wh"] for b in known)
+    stored_wh = sum(b["soc"] / 100 * b["capacity_wh"] for b in known)
+    overall = {
+        "soc": 100 * stored_wh / known_wh if known_wh else None,
+        "stored_wh": stored_wh,
+        "capacity_wh": known_wh,
+        "missing": [b["name"] for b in sized if b["soc"] is None],
+    }
     supply = sum(p["out_w"] or 0.0 for p in powerstreams if p["online"])
     # Delta AC output feeds its own separate load; only AC input is drawn from the house circuit.
     delta_input = sum(b["ac_in_w"] for b in batteries if b["online"])
@@ -200,6 +216,7 @@ def build_snapshot(states, options):
         "house_w": None if net is None else max(0.0, net + supply - delta_input),
         "powerstreams": powerstreams,
         "batteries": batteries,
+        "overall": overall,
     }
 
 
@@ -489,6 +506,8 @@ PAGE = """<!doctype html>
   .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; }
   .kpi span { display:block; font-size:12px; color:var(--muted); text-transform:uppercase; }
   .kpi b { font-size:20px; }
+  .kpi small { display:block; font-size:11px; color:var(--muted); }
+  .zbtns button { min-width:34px; height:28px; border:1px solid var(--line); background:#fff; border-radius:6px; font-size:15px; color:var(--ink); cursor:pointer; }
   .warn { color:#8a2420; font-size:14px; margin:4px 0 0; }
   .node .box { fill:#fff; stroke:#b9c6bd; stroke-width:1.5; }
   .node .t { font-size:11px; fill:var(--muted); text-anchor:middle; }
@@ -512,11 +531,11 @@ PAGE = """<!doctype html>
 <main>
   <div class="card"><svg id="graph" viewBox="0 0 800 460" role="img" aria-label="Energy flow"></svg></div>
   <div class="card">
-    <div class="legend"><span><i style="background:#c0504d"></i>Grid (Tibber)</span><span><i style="background:#2f6fdb"></i>Powerstream output</span><span><i style="background:#8a97c4"></i>Setpoint sent</span><span>● write</span><span>- - grid target</span><span id="chartspan"></span><span>wheel: zoom, drag: pan, double-click: reset</span></div>
+    <div class="legend"><span><i style="background:#c0504d"></i>Grid (Tibber)</span><span><i style="background:#2f6fdb"></i>Powerstream output</span><span><i style="background:#8a97c4"></i>Setpoint sent</span><span>● write</span><span>- - grid target</span><span id="chartspan"></span><span class="zbtns"><button data-z="chart:in" aria-label="Zoom in">+</button> <button data-z="chart:out" aria-label="Zoom out">−</button> <button data-z="chart:reset" aria-label="Reset zoom">⟲</button></span><span>pinch / wheel: zoom, drag: pan</span></div>
     <svg id="chart" class="zoom" viewBox="0 0 800 220" role="img" aria-label="Regulation history"></svg>
   </div>
   <div class="card">
-    <div class="legend"><span><i style="background:#d99a00"></i>Solar input (all Powerstreams, 5 min average)</span><span id="solarspan"></span><span id="solarkwh"></span><span>wheel: zoom, drag: pan, double-click: reset</span></div>
+    <div class="legend"><span><i style="background:#d99a00"></i>Solar input (all Powerstreams, 5 min average)</span><span id="solarspan"></span><span id="solarkwh"></span><span class="zbtns"><button data-z="solar:in" aria-label="Zoom in">+</button> <button data-z="solar:out" aria-label="Zoom out">−</button> <button data-z="solar:reset" aria-label="Reset zoom">⟲</button></span><span>pinch / wheel: zoom, drag: pan</span></div>
     <svg id="solar" class="zoom" viewBox="0 0 800 200" role="img" aria-label="Solar history"></svg>
   </div>
   <div class="card">
@@ -548,32 +567,52 @@ function spanLabel(vw) {
   return (vw.end == null ? 'last ' : 'window ') + t;
 }
 
+function zoomAt(vw, f, factor) {
+  const anchor = viewWindow(vw, vw.tEnd)[0] + f * vw.span;
+  vw.span = Math.max(vw.min, Math.min(vw.limit, vw.span * factor));
+  vw.end = anchor + (1 - f) * vw.span;
+}
+
+const redraws = {};
 function attachZoom(id, redraw) {
   const svg = document.getElementById(id), vw = views[id];
+  redraws[id] = redraw;
   const frac = e => { const r = svg.getBoundingClientRect(); return Math.max(0, Math.min(1, ((e.clientX - r.left) / r.width * 800 - PAD_L) / (800 - PAD_L - PAD_R))); };
   svg.addEventListener('wheel', e => {
     if (vw.tEnd == null) return;
     e.preventDefault();
-    const f = frac(e), anchor = viewWindow(vw, vw.tEnd)[0] + f * vw.span;
-    vw.span = Math.max(vw.min, Math.min(vw.limit, vw.span * (e.deltaY < 0 ? 0.8 : 1.25)));
-    vw.end = anchor + (1 - f) * vw.span;
+    zoomAt(vw, frac(e), e.deltaY < 0 ? 0.8 : 1.25);
     redraw();
   }, {passive: false});
-  let lastX = null;
-  svg.addEventListener('pointerdown', e => { lastX = e.clientX; svg.setPointerCapture(e.pointerId); });
+  const ptrs = new Map();
+  svg.addEventListener('pointerdown', e => { ptrs.set(e.pointerId, {x: e.clientX, y: e.clientY}); svg.setPointerCapture(e.pointerId); });
   svg.addEventListener('pointermove', e => {
-    if (lastX == null || vw.tEnd == null) return;
-    const r = svg.getBoundingClientRect();
-    const dt = -(e.clientX - lastX) / r.width * 800 / (800 - PAD_L - PAD_R) * vw.span;
-    lastX = e.clientX;
-    vw.end = viewWindow(vw, vw.tEnd)[1] + dt;
+    const prev = ptrs.get(e.pointerId);
+    if (!prev || vw.tEnd == null) return;
+    const now = {x: e.clientX, y: e.clientY}, other = [...ptrs].find(([k]) => k !== e.pointerId);
+    ptrs.set(e.pointerId, now);
+    if (other) {
+      const o = other[1], before = Math.hypot(prev.x - o.x, prev.y - o.y), after = Math.hypot(now.x - o.x, now.y - o.y);
+      if (before < 10 || after < 10) return;
+      zoomAt(vw, frac({clientX: (now.x + o.x) / 2}), before / after);
+    } else {
+      const r = svg.getBoundingClientRect();
+      vw.end = viewWindow(vw, vw.tEnd)[1] - (now.x - prev.x) / r.width * 800 / (800 - PAD_L - PAD_R) * vw.span;
+    }
     redraw();
   });
-  const release = () => { lastX = null; };
+  const release = e => ptrs.delete(e.pointerId);
   svg.addEventListener('pointerup', release);
   svg.addEventListener('pointercancel', release);
   svg.addEventListener('dblclick', () => { vw.span = vw.initial; vw.end = null; redraw(); });
 }
+
+document.querySelectorAll('.zbtns button').forEach(b => b.addEventListener('click', () => {
+  const [id, act] = b.dataset.z.split(':'), vw = views[id];
+  if (vw.tEnd == null) return;
+  if (act === 'reset') { vw.span = vw.initial; vw.end = null; } else zoomAt(vw, 0.5, act === 'in' ? 0.5 : 2);
+  redraws[id]();
+}));
 
 function box(cx, cy, w, h, title, main, sub, o) {
   o = o || {};
@@ -647,11 +686,14 @@ function render(d) {
 
   const out = ps.filter(p => p.online).reduce((s, p) => s + (p.out_w || 0), 0);
   const plan = ps.filter(p => p.online && p.planned_w != null).reduce((s, p) => s + p.planned_w, 0);
-  const kpi = (k, v) => '<div class="kpi"><span>' + k + '</span><b>' + v + '</b></div>';
+  const kpi = (k, v, sub) => '<div class="kpi"><span>' + k + '</span><b>' + v + '</b>' + (sub ? '<small>' + esc(sub) + '</small>' : '') + '</div>';
+  const ov = d.overall;
+  const overallSub = ov && ov.capacity_wh ? (ov.stored_wh / 1000).toFixed(2) + ' / ' + (ov.capacity_wh / 1000).toFixed(2) + ' kWh' + (ov.missing.length ? ' (' + ov.missing.join(', ') + ' offline)' : '') : '';
   document.getElementById('kpis').innerHTML =
     kpi('Grid now', net == null ? '–' : (net >= 0 ? '+' : '') + Math.round(net) + ' W') +
     kpi('Grid target', '+' + (ctl.target_grid_w || 0) + ' W') +
     kpi('Solar now', Math.round(ps.filter(p => p.online).reduce((s, p) => s + (p.pv_w || 0), 0)) + ' W') +
+    kpi('Overall SoC', ov && ov.soc != null ? Math.round(ov.soc) + ' %' : '–', overallSub) +
     kpi('Powerstream out', Math.round(out) + (ctl.status === 'dry-run' || ctl.status === 'active' ? ' → ' + plan : '') + ' W') +
     kpi('Min. battery', min + ' %');
   const warnings = ctl.warnings || [];
