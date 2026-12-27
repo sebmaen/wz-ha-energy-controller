@@ -29,6 +29,8 @@ SOLAR_PATH = "/data/solar_history.json"
 SOLAR_BUCKET = 300
 SOLAR_WINDOW = 24 * 3600
 SOLAR = {}  # bucket start (epoch s) -> [watt sum, sample count]
+SOC_PATH = "/data/soc_history.json"
+SOC = {}  # bucket start (epoch s) -> [overall SoC % sum, sample count]
 
 
 def clamped(raw, key, default, low, high):
@@ -294,37 +296,39 @@ def apply_targets(snapshot, targets, options):
     return actions, warnings
 
 
-def solar_add(now, watts):
+def bucket_add(store, now, value):
     """Caller holds LOCK. Returns True when a new bucket was opened."""
     key = int(now // SOLAR_BUCKET) * SOLAR_BUCKET
-    opened = key not in SOLAR
-    entry = SOLAR.setdefault(key, [0.0, 0])
-    entry[0] += watts
+    opened = key not in store
+    entry = store.setdefault(key, [0.0, 0])
+    entry[0] += value
     entry[1] += 1
-    for old in [k for k in SOLAR if k < now - SOLAR_WINDOW]:
-        del SOLAR[old]
+    for old in [k for k in store if k < now - SOLAR_WINDOW]:
+        del store[old]
     return opened
 
 
-def solar_save():
+def history_save():
     """Caller holds LOCK."""
-    try:
-        with open(SOLAR_PATH + ".tmp", "w", encoding="utf-8") as file:
-            json.dump(SOLAR, file)
-        os.replace(SOLAR_PATH + ".tmp", SOLAR_PATH)
-    except OSError as error:
-        print("solar history not saved:", error, flush=True)
+    for store, path in ((SOLAR, SOLAR_PATH), (SOC, SOC_PATH)):
+        try:
+            with open(path + ".tmp", "w", encoding="utf-8") as file:
+                json.dump(store, file)
+            os.replace(path + ".tmp", path)
+        except OSError as error:
+            print("history not saved:", error, flush=True)
 
 
-def solar_load():
-    try:
-        with open(SOLAR_PATH, encoding="utf-8") as file:
-            saved = json.load(file)
-        cutoff = time.time() - SOLAR_WINDOW
-        with LOCK:
-            SOLAR.update({int(k): v for k, v in saved.items() if int(k) >= cutoff})
-    except (OSError, ValueError, AttributeError):
-        pass
+def history_load():
+    cutoff = time.time() - SOLAR_WINDOW
+    for store, path in ((SOLAR, SOLAR_PATH), (SOC, SOC_PATH)):
+        try:
+            with open(path, encoding="utf-8") as file:
+                saved = json.load(file)
+            with LOCK:
+                store.update({int(k): v for k, v in saved.items() if int(k) >= cutoff})
+        except (OSError, ValueError, AttributeError):
+            pass
 
 
 def parse_ts(value):
@@ -333,15 +337,8 @@ def parse_ts(value):
     return datetime.fromisoformat(value).timestamp()
 
 
-def solar_backfill():
-    """Fill buckets missing from the last 24 h (first start, add-on downtime) from the HA recorder."""
-    now = time.time()
-    states = fetch_states()
-    entities = [e for p in discover(states, "inverter_output_watts")
-                for e in ("sensor.%s_solar_1_watts" % p, "sensor.%s_solar_2_watts" % p) if e in states]
-    if not entities:
-        return
-    start = now - SOLAR_WINDOW
+def recorded_series(entities, start, now, fallback):
+    """Recorder history per entity as (times, values); non-numeric states become `fallback`."""
     stamp = lambda t: urllib.parse.quote(time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(t)))
     path = "/history/period/%s?filter_entity_id=%s&end_time=%s&minimal_response&no_attributes" % (
         stamp(start), ",".join(entities), stamp(now))
@@ -352,32 +349,77 @@ def solar_backfill():
             try:
                 value = float(row["state"])
             except (KeyError, TypeError, ValueError):
-                value = 0.0
+                value = fallback
             points.append((parse_ts(row.get("last_changed") or row.get("lu") or start), value))
         series.append(([t for t, _ in points], [v for _, v in points]))
+    return series
+
+
+def sample_points(series, key):
+    """Five held values per series inside the bucket starting at `key`."""
+    out = []
+    for times, values in series:
+        row = []
+        for step in range(5):
+            index = bisect.bisect_right(times, key + 30 + 60 * step) - 1
+            row.append(values[index] if index >= 0 else None)
+        out.append(row)
+    return out
+
+
+def missing_buckets(store, now):
     current = int(now // SOLAR_BUCKET) * SOLAR_BUCKET
-    first = (int(start // SOLAR_BUCKET) + 1) * SOLAR_BUCKET
+    first = (int(now - SOLAR_WINDOW) // SOLAR_BUCKET + 1) * SOLAR_BUCKET
+    return [k for k in range(first, current, SOLAR_BUCKET) if k not in store]
+
+
+def solar_backfill(states, now):
+    """Fill buckets missing from the last 24 h (first start, add-on downtime) from the HA recorder."""
+    entities = [e for p in discover(states, "inverter_output_watts")
+                for e in ("sensor.%s_solar_1_watts" % p, "sensor.%s_solar_2_watts" % p) if e in states]
+    if not entities:
+        return
+    series = recorded_series(entities, now - SOLAR_WINDOW, now, 0.0)
     with LOCK:
-        for key in range(first, current, SOLAR_BUCKET):
-            if key in SOLAR:
-                continue
-            total = 0.0
-            for times, values in series:
-                samples = []
-                for step in range(5):
-                    index = bisect.bisect_right(times, key + 30 + 60 * step) - 1
-                    samples.append(values[index] if index >= 0 else 0.0)
-                total += sum(samples) / len(samples)
-            SOLAR[key] = [total, 1]
-        solar_save()
+        for key in missing_buckets(SOLAR, now):
+            rows = sample_points(series, key)
+            SOLAR[key] = [sum(sum(v or 0.0 for v in row) / len(row) for row in rows), 1]
+        history_save()
 
 
-def solar_startup():
-    solar_load()
-    try:
-        solar_backfill()
-    except Exception as error:
-        print("solar backfill failed:", error, flush=True)
+def soc_backfill(states, now):
+    options = load_options()
+    caps, entities = {}, []
+    for battery, cap in ((options["priority_battery"], options["priority_battery_capacity_wh"]),
+                         (options["grid_charging_battery"], options["grid_charging_battery_capacity_wh"])):
+        entity = next((e for e in ("sensor.%s_battery_level" % battery, "sensor.%s_main_battery_level" % battery) if e in states), None)
+        if entity:
+            entities.append(entity)
+            caps[entity] = cap
+    if not entities:
+        return
+    series = recorded_series(entities, now - SOLAR_WINDOW, now, None)
+    weights = [caps[e] for e in entities]
+    with LOCK:
+        for key in missing_buckets(SOC, now):
+            rows = sample_points(series, key)
+            socs = []
+            for step in range(5):
+                known = [(w, row[step]) for w, row in zip(weights, rows) if row[step] is not None]
+                if known:
+                    socs.append(sum(w * v for w, v in known) / sum(w for w, _ in known))
+            if socs:
+                SOC[key] = [sum(socs) / len(socs), 1]
+        history_save()
+
+
+def history_startup():
+    history_load()
+    for backfill in (solar_backfill, soc_backfill):
+        try:
+            backfill(fetch_states(), time.time())
+        except Exception as error:
+            print("%s failed: %s" % (backfill.__name__, error), flush=True)
 
 
 def run_cycle(state):
@@ -452,8 +494,12 @@ def run_cycle(state):
                 "house_w": snapshot["house_w"],
                 "wrote": any("->" in a for a in actions),
             })
-            if solar_add(time.time(), sum(p["pv_w"] for p in online)):
-                solar_save()
+            opened = bucket_add(SOLAR, time.time(), sum(p["pv_w"] for p in online))
+            overall_soc = snapshot["overall"]["soc"]
+            if overall_soc is not None:
+                opened = bucket_add(SOC, time.time(), overall_soc) or opened
+            if opened:
+                history_save()
 
 
 def meter_stamp(options):
@@ -535,7 +581,7 @@ PAGE = """<!doctype html>
     <svg id="chart" class="zoom" viewBox="0 0 800 220" role="img" aria-label="Regulation history"></svg>
   </div>
   <div class="card">
-    <div class="legend"><span><i style="background:#d99a00"></i>Solar input (all Powerstreams, 5 min average)</span><span id="solarspan"></span><span id="solarkwh"></span><span class="zbtns"><button data-z="solar:in" aria-label="Zoom in">+</button> <button data-z="solar:out" aria-label="Zoom out">−</button> <button data-z="solar:reset" aria-label="Reset zoom">⟲</button></span><span>pinch / wheel: zoom, drag: pan</span></div>
+    <div class="legend"><span><i style="background:#d99a00"></i>Solar input (all Powerstreams, 5 min average)</span><span><i style="background:#2f6fdb"></i>Overall SoC (right axis)</span><span id="solarspan"></span><span id="solarkwh"></span><span class="zbtns"><button data-z="solar:in" aria-label="Zoom in">+</button> <button data-z="solar:out" aria-label="Zoom out">−</button> <button data-z="solar:reset" aria-label="Reset zoom">⟲</button></span><span>pinch / wheel: zoom, drag: pan</span></div>
     <svg id="solar" class="zoom" viewBox="0 0 800 200" role="img" aria-label="Solar history"></svg>
   </div>
   <div class="card">
@@ -547,12 +593,12 @@ PAGE = """<!doctype html>
 const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const watts = v => v == null ? '–' : Math.round(v) + ' W';
 const COLOR = {solar:'#d99a00', battery:'#2f6fdb', import:'#c0504d', export:'#2e9b5f', ac:'#7a4fc4'};
-const PAD_L = 46, PAD_R = 12;
+const PAD_L = 46;
 const cache = {};
 // end: absolute window end in epoch s, null follows live data
 const views = {
-  chart: {span: 600, initial: 600, min: 30, limit: 600, end: null, tEnd: null},
-  solar: {span: 86400, initial: 86400, min: 1800, limit: 86400, end: null, tEnd: null}
+  chart: {span: 600, initial: 600, min: 30, limit: 600, end: null, tEnd: null, padR: 12},
+  solar: {span: 86400, initial: 86400, min: 1800, limit: 86400, end: null, tEnd: null, padR: 40}
 };
 
 function viewWindow(vw, tEnd) {
@@ -577,7 +623,7 @@ const redraws = {};
 function attachZoom(id, redraw) {
   const svg = document.getElementById(id), vw = views[id];
   redraws[id] = redraw;
-  const frac = e => { const r = svg.getBoundingClientRect(); return Math.max(0, Math.min(1, ((e.clientX - r.left) / r.width * 800 - PAD_L) / (800 - PAD_L - PAD_R))); };
+  const frac = e => { const r = svg.getBoundingClientRect(); return Math.max(0, Math.min(1, ((e.clientX - r.left) / r.width * 800 - PAD_L) / (800 - PAD_L - vw.padR))); };
   svg.addEventListener('wheel', e => {
     if (vw.tEnd == null) return;
     e.preventDefault();
@@ -597,7 +643,7 @@ function attachZoom(id, redraw) {
       zoomAt(vw, frac({clientX: (now.x + o.x) / 2}), before / after);
     } else {
       const r = svg.getBoundingClientRect();
-      vw.end = viewWindow(vw, vw.tEnd)[1] - (now.x - prev.x) / r.width * 800 / (800 - PAD_L - PAD_R) * vw.span;
+      vw.end = viewWindow(vw, vw.tEnd)[1] - (now.x - prev.x) / r.width * 800 / (800 - PAD_L - vw.padR) * vw.span;
     }
     redraw();
   });
@@ -717,7 +763,7 @@ async function refresh() {
 
 function drawChart(h, target) {
   const svg = document.getElementById('chart');
-  const W = 800, H = 220, L = PAD_L, R = PAD_R, T = 12, B = 26;
+  const W = 800, H = 220, L = PAD_L, R = views.chart.padR, T = 12, B = 26;
   if (!h || h.length < 2) { svg.innerHTML = '<text class="axis" x="400" y="110" text-anchor="middle">collecting data…</text>'; return; }
   const tEnd = h[h.length - 1].t, vw = views.chart;
   vw.tEnd = tEnd; vw.limit = Math.max(600, tEnd - h[0].t);
@@ -756,7 +802,7 @@ function drawChart(h, target) {
 }
 function drawSolar(data) {
   const svg = document.getElementById('solar');
-  const W = 800, H = 200, L = PAD_L, R = PAD_R, T = 12, B = 26, BUCKET = 300;
+  const W = 800, H = 200, L = PAD_L, R = views.solar.padR, T = 12, B = 26, BUCKET = 300;
   if (!data || !data.length) { svg.innerHTML = '<text class="axis" x="400" y="100" text-anchor="middle">collecting data…</text>'; return; }
   const tEnd = Math.floor(Date.now() / 1000), vw = views.solar;
   vw.tEnd = tEnd;
@@ -781,13 +827,23 @@ function drawSolar(data) {
   });
   area = line + ' L' + x(pts[pts.length - 1][0] + BUCKET).toFixed(1) + ' ' + y(0) + ' L' + x(pts[0][0]).toFixed(1) + ' ' + y(0) + ' Z';
   s += '<path d="' + area + '" fill="#d99a00" opacity=".22"/><path d="' + line + '" fill="none" stroke="#d99a00" stroke-width="1.8" stroke-linejoin="round"/>';
+  const ys = v => T + (100 - v) / 100 * (H - T - B);
+  let soc = '', open = false;
+  pts.forEach(p => {
+    if (p[2] == null) { open = false; return; }
+    const x0 = x(p[0]).toFixed(1), x1 = x(p[0] + BUCKET).toFixed(1), yy = ys(p[2]).toFixed(1);
+    soc += (open ? ' L' : ' M') + x0 + ' ' + yy + ' L' + x1 + ' ' + yy;
+    open = true;
+  });
+  if (soc) s += '<path d="' + soc + '" fill="none" stroke="#2f6fdb" stroke-width="2" stroke-linejoin="round"/>';
+  [0, 50, 100].forEach(v => { s += '<text class="axis" x="' + (W - R + 6) + '" y="' + (ys(v) + 4) + '" style="fill:#2f6fdb">' + v + ' %</text>'; });
   const stepS = [900, 1800, 3600, 7200, 14400].find(n => SPAN / n <= 7) || 14400;
   const tz = -new Date().getTimezoneOffset() * 60;
   for (let t = Math.floor((winEnd + tz) / stepS) * stepS - tz; t > tStart; t -= stepS) {
     s += '<text class="axis" x="' + x(t) + '" y="' + (H - 6) + '" text-anchor="middle">' + new Date(t * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) + '</text>';
   }
   svg.innerHTML = s;
-  document.getElementById('solarkwh').textContent = (pts.reduce((a, p) => a + p[1] * BUCKET, 0) / 3.6e6).toFixed(2) + ' kWh in 24 h';
+  document.getElementById('solarkwh').textContent = (data.reduce((a, p) => a + p[1] * BUCKET, 0) / 3.6e6).toFixed(2) + ' kWh in 24 h';
 }
 attachZoom('chart', () => drawChart(cache.h, cache.target));
 attachZoom('solar', () => drawSolar(cache.sol));
@@ -821,7 +877,8 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(body, "application/json")
         elif path == "/api/solar":
             with LOCK:
-                body = json.dumps([[k, v[0] / v[1]] for k, v in sorted(SOLAR.items()) if v[1]]).encode("utf-8")
+                body = json.dumps([[k, v[0] / v[1], SOC[k][0] / SOC[k][1] if k in SOC else None]
+                                   for k, v in sorted(SOLAR.items()) if v[1]]).encode("utf-8")
             self.respond(body, "application/json")
         else:
             self.respond(b'{"error": "not found"}', "application/json", 404)
@@ -832,7 +889,7 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     print("SUPERVISOR_TOKEN present:", bool(TOKEN), flush=True)
-    threading.Thread(target=solar_startup, daemon=True).start()
+    threading.Thread(target=history_startup, daemon=True).start()
     threading.Thread(target=control_loop, daemon=True).start()
     print("WZ Energy Controller listening on port %d" % PORT, flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
